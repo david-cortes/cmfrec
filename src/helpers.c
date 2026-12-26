@@ -1131,6 +1131,40 @@ real_t sum_sq_div_w(real_t *restrict arr, real_t *restrict w, size_t n, bool com
     return res;
 }
 
+/* Fused 4-row and 1-row sparse-to-dense axpy helpers preserving left-to-right
+   accumulation order while reducing writes to the destination row and avoiding
+   per-nonzero BLAS call overhead. */
+static inline void axpy_dense_row_4
+(
+    const int_t n,
+    const real_t a0, const real_t *x0,
+    const real_t a1, const real_t *x1,
+    const real_t a2, const real_t *x2,
+    const real_t a3, const real_t *x3,
+    real_t *restrict y
+)
+{
+    for (int_t j = 0; j < n; j++) {
+        real_t acc = y[j];
+        acc += a0 * x0[j];
+        acc += a1 * x1[j];
+        acc += a2 * x2[j];
+        acc += a3 * x3[j];
+        y[j] = acc;
+    }
+}
+
+static inline void axpy_dense_row_1
+(
+    const int_t n,
+    const real_t a0, const real_t *x0,
+    real_t *restrict y
+)
+{
+    for (int_t j = 0; j < n; j++)
+        y[j] += a0 * x0[j];
+}
+
 /* X <- alpha*A*B + X | A(m,k) is sparse CSR, B(k,n) is dense */
 void tgemm_sp_dense
 (
@@ -1141,9 +1175,9 @@ void tgemm_sp_dense
     int nthreads
 )
 {
-    if (m <= 0 || indptr[0] == indptr[m])
+    if (m <= 0 || n <= 0 || indptr[0] == indptr[m])
         return;
-    real_t *row_ptr;
+    real_t *restrict row_ptr;
     #if defined(_OPENMP) && \
                 ( (_OPENMP < 200801)  /* OpenMP < 3.0 */ \
                   || defined(_WIN32) || defined(_WIN64) \
@@ -1157,8 +1191,20 @@ void tgemm_sp_dense
                 private(row_ptr)
         for (size_t_for row = 0; row < (size_t)m; row++) {
             row_ptr = OutputMat + row*ldc;
-            for (size_t col = indptr[row]; col < indptr[row+1]; col++)
-                cblas_taxpy(n, alpha*values[col], DenseMat + (size_t)indices[col]*ldb, 1, row_ptr, 1);
+            size_t col = indptr[row];
+            size_t end = indptr[row+1];
+            for (; end - col >= 4; col += 4) {
+                axpy_dense_row_4(
+                    n,
+                    alpha*values[col],     DenseMat + (size_t)indices[col]*ldb,
+                    alpha*values[col+1],   DenseMat + (size_t)indices[col+1]*ldb,
+                    alpha*values[col+2],   DenseMat + (size_t)indices[col+2]*ldb,
+                    alpha*values[col+3],   DenseMat + (size_t)indices[col+3]*ldb,
+                    row_ptr
+                );
+            }
+            for (; col < end; col++)
+                axpy_dense_row_1(n, alpha*values[col], DenseMat + (size_t)indices[col]*ldb, row_ptr);
         }
     else
         #pragma omp parallel for schedule(guided) num_threads(nthreads) \
@@ -1166,8 +1212,20 @@ void tgemm_sp_dense
                 private(row_ptr)
         for (size_t_for row = 0; row < (size_t)m; row++) {
             row_ptr = OutputMat + row*ldc;
-            for (size_t col = indptr[row]; col < indptr[row+1]; col++)
-                cblas_taxpy(n, values[col], DenseMat + (size_t)indices[col]*ldb, 1, row_ptr, 1);
+            size_t col = indptr[row];
+            size_t end = indptr[row+1];
+            for (; end - col >= 4; col += 4) {
+                axpy_dense_row_4(
+                    n,
+                    values[col],     DenseMat + (size_t)indices[col]*ldb,
+                    values[col+1],   DenseMat + (size_t)indices[col+1]*ldb,
+                    values[col+2],   DenseMat + (size_t)indices[col+2]*ldb,
+                    values[col+3],   DenseMat + (size_t)indices[col+3]*ldb,
+                    row_ptr
+                );
+            }
+            for (; col < end; col++)
+                axpy_dense_row_1(n, values[col], DenseMat + (size_t)indices[col]*ldb, row_ptr);
         }
 }
 
@@ -1180,12 +1238,36 @@ void tgemv_dense_sp
     real_t OutputVec[]
 )
 {
-    if (alpha != 1.)
-        for (size_t ix = 0; ix < nnz; ix++)
-            cblas_taxpy(n, alpha*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
-    else
-        for (size_t ix = 0; ix < nnz; ix++)
-            cblas_taxpy(n, vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
+    if (n <= 0 || nnz == 0)
+        return;
+    size_t ix = 0;
+    if (alpha != 1.) {
+        for (; nnz - ix >= 4; ix += 4) {
+            axpy_dense_row_4(
+                n,
+                alpha*vec_sp[ix],   DenseMat + (size_t)ixB[ix]*lda,
+                alpha*vec_sp[ix+1], DenseMat + (size_t)ixB[ix+1]*lda,
+                alpha*vec_sp[ix+2], DenseMat + (size_t)ixB[ix+2]*lda,
+                alpha*vec_sp[ix+3], DenseMat + (size_t)ixB[ix+3]*lda,
+                OutputVec
+            );
+        }
+        for (; ix < nnz; ix++)
+            axpy_dense_row_1(n, alpha*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, OutputVec);
+    } else {
+        for (; nnz - ix >= 4; ix += 4) {
+            axpy_dense_row_4(
+                n,
+                vec_sp[ix],   DenseMat + (size_t)ixB[ix]*lda,
+                vec_sp[ix+1], DenseMat + (size_t)ixB[ix+1]*lda,
+                vec_sp[ix+2], DenseMat + (size_t)ixB[ix+2]*lda,
+                vec_sp[ix+3], DenseMat + (size_t)ixB[ix+3]*lda,
+                OutputVec
+            );
+        }
+        for (; ix < nnz; ix++)
+            axpy_dense_row_1(n, vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, OutputVec);
+    }
 }
 
 /* Same but with an array of weights */
@@ -1197,8 +1279,21 @@ void tgemv_dense_sp_weighted
     real_t OutputVec[]
 )
 {
-    for (size_t ix = 0; ix < nnz; ix++)
-        cblas_taxpy(n, alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
+    if (n <= 0 || nnz == 0)
+        return;
+    size_t ix = 0;
+    for (; nnz - ix >= 4; ix += 4) {
+        axpy_dense_row_4(
+            n,
+            alpha[ix]*vec_sp[ix],     DenseMat + (size_t)ixB[ix]*lda,
+            alpha[ix+1]*vec_sp[ix+1], DenseMat + (size_t)ixB[ix+1]*lda,
+            alpha[ix+2]*vec_sp[ix+2], DenseMat + (size_t)ixB[ix+2]*lda,
+            alpha[ix+3]*vec_sp[ix+3], DenseMat + (size_t)ixB[ix+3]*lda,
+            OutputVec
+        );
+    }
+    for (; ix < nnz; ix++)
+        axpy_dense_row_1(n, alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, OutputVec);
 }
 
 /* Same, but with both array of weights and scalar weight */
@@ -1210,8 +1305,21 @@ void tgemv_dense_sp_weighted2
     real_t OutputVec[]
 )
 {
-    for (size_t ix = 0; ix < nnz; ix++)
-        cblas_taxpy(n, alpha2*alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
+    if (n <= 0 || nnz == 0)
+        return;
+    size_t ix = 0;
+    for (; nnz - ix >= 4; ix += 4) {
+        axpy_dense_row_4(
+            n,
+            alpha2*alpha[ix]*vec_sp[ix],     DenseMat + (size_t)ixB[ix]*lda,
+            alpha2*alpha[ix+1]*vec_sp[ix+1], DenseMat + (size_t)ixB[ix+1]*lda,
+            alpha2*alpha[ix+2]*vec_sp[ix+2], DenseMat + (size_t)ixB[ix+2]*lda,
+            alpha2*alpha[ix+3]*vec_sp[ix+3], DenseMat + (size_t)ixB[ix+3]*lda,
+            OutputVec
+        );
+    }
+    for (; ix < nnz; ix++)
+        axpy_dense_row_1(n, alpha2*alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, OutputVec);
 }
 
 void tgemv_dense_sp_notrans
