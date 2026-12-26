@@ -529,6 +529,58 @@ void tgemv_dense_sp_weighted2
     int_t ixB[], real_t vec_sp[], size_t nnz,
     real_t OutputVec[]
 );
+void tgemv_dense_sp_gram
+(
+    int_t k,
+    real_t alpha,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], size_t nnz,
+    const real_t p[],
+    real_t OutputVec[]
+);
+void tgemv_dense_sp_gram_weighted
+(
+    int_t k,
+    const real_t weight[], real_t w_shift,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], size_t nnz,
+    const real_t p[],
+    real_t OutputVec[]
+);
+void tgemv_dense_sp_residual
+(
+    int_t k,
+    real_t alpha,
+    const real_t weight[],
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], const real_t vec_sp[], size_t nnz,
+    const real_t a_vec[],
+    real_t OutputVec[]
+);
+void tgemv_dense_sp_implicit_residual
+(
+    int_t k,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], const real_t vec_sp[], size_t nnz,
+    const real_t a_vec[],
+    real_t OutputVec[]
+);
+void tgemv_dense_sp_plus1
+(
+    int_t k,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], const real_t vec_sp[], size_t nnz,
+    real_t OutputVec[]
+);
+void tsyr_dense_sp
+(
+    int_t k,
+    real_t alpha,
+    const real_t weight[], real_t w_shift,
+    const real_t DenseMat[], size_t ldb,
+    const int_t ixB[], size_t nnz,
+    real_t A[], size_t lda
+);
 void tgemv_dense_sp_notrans
 (
     int_t m, int_t n,

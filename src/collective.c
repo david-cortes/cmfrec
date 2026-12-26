@@ -1614,11 +1614,7 @@ void collective_closed_form_block
 
     else if (nnz_u_vec) /* Sparse u_vec */
     {
-        for (size_t ix = 0; ix < nnz_u_vec; ix++)
-            cblas_tsyr(CblasRowMajor, CblasUpper,
-                       k_user+k, 1.,
-                       C + (size_t)u_vec_ixB[ix]*k_totC, 1,
-                       bufferBeTBe, k_totA);
+        tsyr_dense_sp(k_user+k, 1., NULL, 0., C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, bufferBeTBe, (size_t)k_totA);
         if (w_user != 1.)
             cblas_tscal(square(k_totA) - k_main*k_totA - k_main,
                         w_user, bufferBeTBe, 1);
@@ -1657,11 +1653,7 @@ void collective_closed_form_block
         }
 
         else if (Xa_dense == NULL && NA_as_zero_X && weight != NULL) {
-            for (size_t ix = 0; ix < nnz; ix++)
-                cblas_tsyr(CblasRowMajor, CblasUpper,
-                           k+k_main, weight[ix]-1.,
-                           B + (size_t)k_item + (size_t)ixB[ix]*(size_t)ldb, 1,
-                           bufferBeTBe + offset_square, k_totA);
+            tsyr_dense_sp(k+k_main, 1., weight, -1., B + k_item, (size_t)ldb, ixB, nnz, bufferBeTBe + offset_square, (size_t)k_totA);
         }
 
         /* Note: nothing extra is required when having 'NA_as_zero_X' without
@@ -1691,12 +1683,7 @@ void collective_closed_form_block
 
     else /* Sparse Xa - this is the expected scenario for most use-cases */
     {
-        for (size_t ix = 0; ix < nnz; ix++)
-            cblas_tsyr(CblasRowMajor, CblasUpper,
-                       k+k_main,
-                       (weight == NULL)? (1.) : (weight[ix]),
-                       B + (size_t)k_item + (size_t)ixB[ix]*(size_t)ldb, 1,
-                       bufferBeTBe + offset_square, k_totA);
+        tsyr_dense_sp(k+k_main, 1., weight, 0., B + k_item, (size_t)ldb, ixB, nnz, bufferBeTBe + offset_square, (size_t)k_totA);
     }
 
     /* TODO: could add BiTBi to BtB beforehand and save one operation that way,
@@ -2022,11 +2009,7 @@ void collective_closed_form_block_implicit
     {
         if (add_C)
         {
-            for (size_t ix = 0; ix < nnz_u_vec; ix++)
-                cblas_tsyr(CblasRowMajor, CblasUpper,
-                           k_user+k, w_user,
-                           C + (size_t)u_vec_ixB[ix]*(size_t)k_totC, 1,
-                           BtB, k_totA);
+            tsyr_dense_sp(k_user+k, w_user, NULL, 0., C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, BtB, (size_t)k_totA);
         }
 
         if (add_U)
@@ -2091,18 +2074,9 @@ void collective_closed_form_block_implicit
     /* t(Be)*Be, lower-right square (from B)
             AND
        Be*t(Xe), upper part (from X) */
-    for (size_t ix = 0; ix < nnz; ix++) {
-        cblas_taxpy(k + k_main, Xa[ix] + 1.,
-                    B + (size_t)k_item + (size_t)ixB[ix]*k_totB, 1,
-                    a_vec + k_user, 1);
-    }
+    tgemv_dense_sp_plus1(k + k_main, B + k_item, (size_t)k_totB, ixB, Xa, nnz, a_vec + k_user);
 
-    for (size_t ix = 0; ix < nnz; ix++) {
-        cblas_tsyr(CblasRowMajor, CblasUpper, k+k_main,
-                   Xa[ix],
-                   B + (size_t)k_item + (size_t)ixB[ix]*k_totB, 1,
-                   BtB + offset_square, k_totA);
-    }
+    tsyr_dense_sp(k + k_main, 1., Xa, 0., B + k_item, (size_t)k_totB, ixB, nnz, BtB + offset_square, (size_t)k_totA);
 
     if (!nonneg && !l1_lam)
         tposv_(&lo, &k_totA, &one,
@@ -2501,18 +2475,7 @@ void collective_block_cg
 
     else
     {
-        for (size_t ix = 0; ix < nnz; ix++)
-        {
-            coef = cblas_tdot(k + k_main,
-                              B
-                                + (size_t)k_item
-                                + (size_t)ixB[ix]*(size_t)ldb, 1,
-                              a_vec + k_user, 1);
-            cblas_taxpy(k + k_main,
-                        (-coef + Xa[ix]) * ((weight == NULL)? 1. : weight[ix]),
-                        B + (size_t)k_item + (size_t)ixB[ix]*(size_t)ldb, 1,
-                        r + k_user, 1);
-        }
+        tgemv_dense_sp_residual(k + k_main, 1., weight, B + k_item, (size_t)ldb, ixB, Xa, nnz, a_vec + k_user, r + k_user);
     }
 
     /* t(C)*t(U) - t(C)*C*a */
@@ -2609,15 +2572,7 @@ void collective_block_cg
 
     else if (u_vec_sp != NULL)
     {
-        for (size_t ix = 0; ix < nnz_u_vec; ix++)
-        {
-            coef = cblas_tdot(k_user+k,
-                              C + (size_t)u_vec_ixB[ix]*(size_t)k_totC, 1,
-                              a_vec, 1);
-            cblas_taxpy(k_user+k, w_user * (-coef + u_vec_sp[ix]),
-                        C + (size_t)u_vec_ixB[ix]*(size_t)k_totC, 1,
-                        r, 1);
-        }
+        tgemv_dense_sp_residual(k_user + k, w_user, NULL, C, (size_t)k_totC, u_vec_ixB, u_vec_sp, nnz_u_vec, a_vec, r);
     }
 
     /* t(Bi)*t(Xi) - t(Bi)*Bi*a */
@@ -2705,19 +2660,7 @@ void collective_block_cg
                             1., precomputedBtB, ld_BtB,
                             pp + k_user, 1,
                             0., Ap + k_user, 1);
-                for (size_t ix = 0; ix < nnz; ix++) {
-                    coef = cblas_tdot(k+k_main,
-                                      B
-                                        + (size_t)k_item
-                                        + (size_t)ixB[ix]*(size_t)ldb,
-                                      1,
-                                      pp + k_user, 1);
-                    cblas_taxpy(k+k_main, (weight[ix] - 1.) * coef,
-                                B
-                                  + (size_t)k_item
-                                  + (size_t)ixB[ix]*(size_t)ldb, 1,
-                                Ap + k_user, 1);
-                }
+                tgemv_dense_sp_gram_weighted(k + k_main, weight, -1., B + k_item, (size_t)ldb, ixB, nnz, pp + k_user, Ap + k_user);
             }
 
             else
@@ -2777,19 +2720,10 @@ void collective_block_cg
 
         else
         {
-            for (size_t ix = 0; ix < nnz; ix++)
-            {
-                coef = cblas_tdot(k+k_main,
-                                  B
-                                    + (size_t)k_item
-                                    + (size_t)ixB[ix]*(size_t)ldb, 1,
-                                  pp + k_user, 1);
-                cblas_taxpy(k+k_main, coef * ((weight == NULL)? 1. : weight[ix]),
-                            B
-                              + (size_t)k_item
-                              + (size_t)ixB[ix]*(size_t)ldb, 1,
-                            Ap + k_user, 1);
-            }
+            if (weight == NULL)
+                tgemv_dense_sp_gram(k + k_main, 1., B + k_item, (size_t)ldb, ixB, nnz, pp + k_user, Ap + k_user);
+            else
+                tgemv_dense_sp_gram_weighted(k + k_main, weight, 0., B + k_item, (size_t)ldb, ixB, nnz, pp + k_user, Ap + k_user);
         }
 
         /* t(C)*C*p */
@@ -2847,15 +2781,7 @@ void collective_block_cg
 
         else if (u_vec_sp != NULL)
         {
-            for (size_t ix = 0; ix < nnz_u_vec; ix++)
-            {
-                coef = cblas_tdot(k_user+k,
-                                  C + (size_t)u_vec_ixB[ix]*(size_t)k_totC, 1,
-                                  pp, 1);
-                cblas_taxpy(k_user+k, w_user * coef,
-                            C + (size_t)u_vec_ixB[ix]*(size_t)k_totC, 1,
-                            Ap, 1);
-            }
+            tgemv_dense_sp_gram(k_user + k, w_user, C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, pp, Ap);
         }
 
         /* t(Bi)*Bi*p */
@@ -3011,16 +2937,7 @@ void collective_block_cg_implicit
                 -1., precomputedBtB, ld_BtB,
                 a_vec + k_user, 1,
                 0., r + k_user, 1);
-    for (size_t ix = 0; ix < nnz; ix++)
-    {
-        coef = cblas_tdot(k+k_main,
-                          B + (size_t)k_item + (size_t)ixB[ix]*ldb, 1,
-                          a_vec + k_user, 1);
-        cblas_taxpy(k+k_main,
-                    -(coef - 1.) * Xa[ix] - coef,
-                    B + (size_t)k_item + (size_t)ixB[ix]*ldb, 1,
-                    r + k_user, 1);
-    }
+    tgemv_dense_sp_implicit_residual(k + k_main, B + k_item, ldb, ixB, Xa, nnz, a_vec + k_user, r + k_user);
 
     /* t(C)*t(U) - t(C)*C*a */
     if (u_vec != NULL && cnt_NA_u == 0)
@@ -3116,15 +3033,7 @@ void collective_block_cg_implicit
 
     else if (u_vec_sp != NULL)
     {
-        for (size_t ix = 0; ix < nnz_u_vec; ix++)
-        {
-            coef = cblas_tdot(k_user+k,
-                              C + (size_t)u_vec_ixB[ix]*(size_t)k_totC, 1,
-                              a_vec, 1);
-            cblas_taxpy(k_user+k, w_user * (-coef + u_vec_sp[ix]),
-                        C + (size_t)u_vec_ixB[ix]*(size_t)k_totC, 1,
-                        r, 1);
-        }
+        tgemv_dense_sp_residual(k_user + k, w_user, NULL, C, (size_t)k_totC, u_vec_ixB, u_vec_sp, nnz_u_vec, a_vec, r);
     }
 
     /* diag(lam) */
@@ -3159,15 +3068,7 @@ void collective_block_cg_implicit
                     1., precomputedBtB, ld_BtB,
                     pp + k_user, 1,
                     0., Ap + k_user, 1);
-        for (size_t ix = 0; ix < nnz; ix++) {
-            coef = cblas_tdot(k+k_main,
-                              B + (size_t)k_item + (size_t)ixB[ix]*ldb, 1,
-                              pp + k_user, 1);
-            cblas_taxpy(k+k_main,
-                        coef * (Xa[ix] - 1.) + coef,
-                        B + (size_t)k_item + (size_t)ixB[ix]*ldb, 1,
-                        Ap + k_user, 1);
-        }
+        tgemv_dense_sp_gram_weighted(k + k_main, Xa, 0., B + k_item, ldb, ixB, nnz, pp + k_user, Ap + k_user);
 
         /* t(C)*C*p */
         if ((u_vec != NULL && cnt_NA_u == 0) ||
@@ -3224,15 +3125,7 @@ void collective_block_cg_implicit
 
         else if (u_vec_sp != NULL)
         {
-            for (size_t ix = 0; ix < nnz_u_vec; ix++)
-            {
-                coef = cblas_tdot(k_user+k,
-                                  C + (size_t)u_vec_ixB[ix]*(size_t)k_totC, 1,
-                                  pp, 1);
-                cblas_taxpy(k_user+k, w_user * coef,
-                            C + (size_t)u_vec_ixB[ix]*(size_t)k_totC, 1,
-                            Ap, 1);
-            }
+            tgemv_dense_sp_gram(k_user + k, w_user, C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, pp, Ap);
         }
 
         /* diag(lam) */

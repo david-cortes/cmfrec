@@ -830,12 +830,9 @@ void factors_closed_form
 
         if (weight != NULL)
         {
+            tsyr_dense_sp(k, 1., weight, -1., B, (size_t)ldb, ixB, nnz, bufferBtB, (size_t)k);
             for (size_t ix = 0; ix < nnz; ix++)
             {
-                cblas_tsyr(CblasRowMajor, CblasUpper,
-                           k, (weight[ix] - 1.),
-                           B + (size_t)ixB[ix]*(size_t)ldb, 1,
-                           bufferBtB, k);
                 cblas_taxpy(k,
                             (weight[ix] * Xa[ix])
                                 -
@@ -1005,11 +1002,7 @@ void factors_closed_form
 
         /* Now t(B)*B */
         set_to_zero(bufferBtB, square(k));
-        for (size_t ix = 0; ix < nnz; ix++)
-            cblas_tsyr(CblasRowMajor, CblasUpper, k,
-                       (weight == NULL)? (1.) : (weight[ix]),
-                       B + (size_t)ixB[ix]*(size_t)ldb, 1,
-                       bufferBtB, k);
+        tsyr_dense_sp(k, 1., weight, 0., B, (size_t)ldb, ixB, nnz, bufferBtB, (size_t)k);
     }
 
     else
@@ -1110,30 +1103,10 @@ void factors_explicit_cg
     real_t *restrict p  = Ap + k;
     real_t *restrict r  = p  + k;
     set_to_zero(r, k);
-    real_t coef;
     real_t a;
     real_t r_old, r_new;
 
-    if (weight == NULL)
-    {
-        for (size_t ix = 0; ix < nnz; ix++)
-        {
-            coef  = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, a_vec, 1);
-            coef -= Xa[ix];
-            cblas_taxpy(k, -coef, B + (size_t)ixB[ix]*ldb, 1, r, 1);
-        }
-    }
-
-    else
-    {
-        for (size_t ix = 0; ix < nnz; ix++)
-        {
-            coef  = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, a_vec, 1);
-            coef -= Xa[ix];
-            coef *= weight[ix];
-            cblas_taxpy(k, -coef, B + (size_t)ixB[ix]*ldb, 1, r, 1);
-        }
-    }
+    tgemv_dense_sp_residual(k, 1., weight, B, (size_t)ldb, ixB, Xa, nnz, a_vec, r);
 
     cblas_taxpy(k, -lam, a_vec, 1, r, 1);
     if (lam != lam_last) r[k-1] -= (lam_last - lam) * a_vec[k-1];
@@ -1153,18 +1126,10 @@ void factors_explicit_cg
     for (int_t cg_step = 0; cg_step < max_cg_steps; cg_step++)
     {
         set_to_zero(Ap, k);
-        if (weight == NULL) {
-            for (size_t ix = 0; ix < nnz; ix++) {
-                coef = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, p, 1);
-                cblas_taxpy(k, coef, B + (size_t)ixB[ix]*ldb, 1, Ap, 1);
-            }
-        } else {
-            for (size_t ix = 0; ix < nnz; ix++) {
-                coef = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, p, 1);
-                coef *= weight[ix];
-                cblas_taxpy(k, coef, B + (size_t)ixB[ix]*ldb, 1, Ap, 1);
-            }
-        }
+        if (weight == NULL)
+            tgemv_dense_sp_gram(k, 1., B, (size_t)ldb, ixB, nnz, p, Ap);
+        else
+            tgemv_dense_sp_gram_weighted(k, weight, 0., B, (size_t)ldb, ixB, nnz, p, Ap);
         cblas_taxpy(k, lam, p, 1, Ap, 1);
         if (lam != lam_last) Ap[k-1] += (lam_last - lam) * p[k-1];
 
@@ -1204,30 +1169,10 @@ void factors_explicit_pcg
     real_t *restrict z  = r  + k;
     real_t *restrict PC = z  + k;
     set_to_zero(r, k);
-    real_t coef;
     real_t a;
     real_t r_old, r_new;
 
-    if (weight == NULL)
-    {
-        for (size_t ix = 0; ix < nnz; ix++)
-        {
-            coef  = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, a_vec, 1);
-            coef -= Xa[ix];
-            cblas_taxpy(k, -coef, B + (size_t)ixB[ix]*ldb, 1, r, 1);
-        }
-    }
-
-    else
-    {
-        for (size_t ix = 0; ix < nnz; ix++)
-        {
-            coef  = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, a_vec, 1);
-            coef -= Xa[ix];
-            coef *= weight[ix];
-            cblas_taxpy(k, -coef, B + (size_t)ixB[ix]*ldb, 1, r, 1);
-        }
-    }
+    tgemv_dense_sp_residual(k, 1., weight, B, (size_t)ldb, ixB, Xa, nnz, a_vec, r);
     cblas_taxpy(k, -lam, a_vec, 1, r, 1);
     if (lam != lam_last) r[k-1] -= (lam_last - lam) * a_vec[k-1];
 
@@ -1263,18 +1208,10 @@ void factors_explicit_pcg
     for (int_t cg_step = 0; cg_step < max_cg_steps; cg_step++)
     {
         set_to_zero(Ap, k);
-        if (weight == NULL) {
-            for (size_t ix = 0; ix < nnz; ix++) {
-                coef = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, p, 1);
-                cblas_taxpy(k, coef, B + (size_t)ixB[ix]*ldb, 1, Ap, 1);
-            }
-        } else {
-            for (size_t ix = 0; ix < nnz; ix++) {
-                coef = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, p, 1);
-                coef *= weight[ix];
-                cblas_taxpy(k, coef, B + (size_t)ixB[ix]*ldb, 1, Ap, 1);
-            }
-        }
+        if (weight == NULL)
+            tgemv_dense_sp_gram(k, 1., B, (size_t)ldb, ixB, nnz, p, Ap);
+        else
+            tgemv_dense_sp_gram_weighted(k, weight, 0., B, (size_t)ldb, ixB, nnz, p, Ap);
         cblas_taxpy(k, lam, p, 1, Ap, 1);
         if (lam != lam_last) Ap[k-1] += (lam_last - lam) * p[k-1];
 
@@ -1391,14 +1328,7 @@ void factors_explicit_cg_NA_as_zero_weighted
                         1., precomputedBtB, ld_BtB,
                         p, 1,
                         0., Ap, 1);
-            for (size_t ix = 0; ix < nnz; ix++) {
-                coef = cblas_tdot(k,
-                                  B + (size_t)ixB[ix]*(size_t)ldb, 1,
-                                  p, 1);
-                cblas_taxpy(k, (weight[ix] - 1.) * coef,
-                            B + (size_t)ixB[ix]*(size_t)ldb, 1,
-                            Ap, 1);
-            }
+            tgemv_dense_sp_gram_weighted(k, weight, -1., B, (size_t)ldb, ixB, nnz, p, Ap);
         }
 
         else
@@ -1570,14 +1500,7 @@ void factors_explicit_pcg_NA_as_zero_weighted
                         1., precomputedBtB, ld_BtB,
                         p, 1,
                         0., Ap, 1);
-            for (size_t ix = 0; ix < nnz; ix++) {
-                coef = cblas_tdot(k,
-                                  B + (size_t)ixB[ix]*(size_t)ldb, 1,
-                                  p, 1);
-                cblas_taxpy(k, (weight[ix] - 1.) * coef,
-                            B + (size_t)ixB[ix]*(size_t)ldb, 1,
-                            Ap, 1);
-            }
+            tgemv_dense_sp_gram_weighted(k, weight, -1., B, (size_t)ldb, ixB, nnz, p, Ap);
         }
 
         else
@@ -1925,7 +1848,6 @@ void factors_implicit_cg
     real_t *restrict Ap = buffer_real_t;
     real_t *restrict r  = Ap + k;
     real_t *restrict p  = r  + k;
-    real_t coef;
     real_t r_old, r_new;
     real_t a;
 
@@ -1933,13 +1855,7 @@ void factors_implicit_cg
                 -1., precomputedBtB, ld_BtB,
                 a_vec, 1,
                 0., r, 1);
-    for (size_t ix = 0; ix < nnz; ix++) {
-        coef = cblas_tdot(k, B + (size_t)ixB[ix]*ldb, 1, a_vec, 1);
-        cblas_taxpy(k,
-                    -(coef - 1.) * Xa[ix] - coef,
-                    B + (size_t)ixB[ix]*ldb, 1,
-                    r, 1);
-    }
+    tgemv_dense_sp_implicit_residual(k, B, ldb, ixB, Xa, nnz, a_vec, r);
     cblas_taxpy(k, -lam, a_vec, 1, r, 1);
 
     copy_arr(r, p, k);
@@ -1959,13 +1875,7 @@ void factors_implicit_cg
                     1., precomputedBtB, ld_BtB,
                     p, 1,
                     0., Ap, 1);
-        for (size_t ix = 0; ix < nnz; ix++) {
-            coef = cblas_tdot(k, B + (size_t)ixB[ix]*ldb, 1, p, 1);
-            cblas_taxpy(k,
-                        coef * (Xa[ix] - 1.) + coef,
-                        B + (size_t)ixB[ix]*ldb, 1,
-                        Ap, 1);
-        }
+        tgemv_dense_sp_gram_weighted(k, Xa, 0., B, ldb, ixB, nnz, p, Ap);
         cblas_taxpy(k, lam, p, 1, Ap, 1);
 
         a = r_old / cblas_tdot(k, Ap, 1, p, 1);
@@ -2001,7 +1911,6 @@ void factors_implicit_pcg
     real_t *restrict p  = r  + k;
     real_t *restrict z  = p  + k;
     real_t *restrict PC = z  + k;
-    real_t coef;
     real_t r_old, r_new;
     real_t a;
 
@@ -2020,13 +1929,7 @@ void factors_implicit_pcg
                 -1., precomputedBtB, ld_BtB,
                 a_vec, 1,
                 0., r, 1);
-    for (size_t ix = 0; ix < nnz; ix++) {
-        coef = cblas_tdot(k, B + (size_t)ixB[ix]*ldb, 1, a_vec, 1);
-        cblas_taxpy(k,
-                    -(coef - 1.) * Xa[ix] - coef,
-                    B + (size_t)ixB[ix]*ldb, 1,
-                    r, 1);
-    }
+    tgemv_dense_sp_implicit_residual(k, B, ldb, ixB, Xa, nnz, a_vec, r);
     cblas_taxpy(k, -lam, a_vec, 1, r, 1);
 
     mult2(z, r, PC, k);
@@ -2039,13 +1942,7 @@ void factors_implicit_pcg
                     1., precomputedBtB, ld_BtB,
                     p, 1,
                     0., Ap, 1);
-        for (size_t ix = 0; ix < nnz; ix++) {
-            coef = cblas_tdot(k, B + (size_t)ixB[ix]*ldb, 1, p, 1);
-            cblas_taxpy(k,
-                        coef * (Xa[ix] - 1.) + coef,
-                        B + (size_t)ixB[ix]*ldb, 1,
-                        Ap, 1);
-        }
+        tgemv_dense_sp_gram_weighted(k, Xa, 0., B, ldb, ixB, nnz, p, Ap);
         cblas_taxpy(k, lam, p, 1, Ap, 1);
 
         a = r_old / cblas_tdot(k, Ap, 1, p, 1);
@@ -2079,20 +1976,13 @@ void factors_implicit_chol
         return;
     }
 
-    for (size_t ix = 0; ix < nnz; ix++) {
-        cblas_taxpy(k, Xa[ix] + 1.,
-                    B + (size_t)ixB[ix]*ldb, 1, a_vec, 1);
-    }
+    tgemv_dense_sp_plus1(k, B, ldb, ixB, Xa, nnz, a_vec);
 
     real_t *restrict BtB = buffer_real_t;
     buffer_real_t += square(k);
     set_to_zero(BtB, square(k));
     
-    for (size_t ix = 0; ix < nnz; ix++) {
-        cblas_tsyr(CblasRowMajor, CblasUpper, k,
-                   Xa[ix], B + (size_t)ixB[ix]*ldb, 1,
-                   BtB, k);
-    }
+    tsyr_dense_sp(k, 1., Xa, 0., B, ldb, ixB, nnz, BtB, (size_t)k);
 
     sum_mat(k, k,
             precomputedBtB, ld_BtB,
