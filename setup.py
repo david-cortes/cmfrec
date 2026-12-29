@@ -380,7 +380,7 @@ extra_sparse_dense_macros = [("NO_FUSED_SPARSE_DENSE", None)] if no_fused_sparse
 setup(
     name  = "cmfrec",
     packages = ["cmfrec"],
-    version = '3.5.1-14',
+    version = '3.6.0',
     description = 'Collective matrix factorization',
     author = 'David Cortes',
     url = 'https://github.com/david-cortes/cmfrec',
