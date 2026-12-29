@@ -502,32 +502,86 @@ __attribute__((optimize ("no-trapping-math")))
 ;
 void tgemm_sp_dense
 (
-    int_t m, int_t n, real_t alpha,
-    size_t indptr[], int_t indices[], real_t values[],
-    real_t DenseMat[], size_t ldb,
-    real_t OutputMat[], size_t ldc,
+    const int_t m, const int_t n, const real_t alpha,
+    const size_t *restrict indptr, const int_t *restrict indices,
+    const real_t *restrict values,
+    const real_t *restrict DenseMat, const size_t ldb,
+    real_t *restrict OutputMat, const size_t ldc,
     int nthreads
 );
 void tgemv_dense_sp
 (
-    int_t m, int_t n,
-    real_t alpha, real_t DenseMat[], size_t lda,
-    int_t ixB[], real_t vec_sp[], size_t nnz,
-    real_t OutputVec[]
+    const int_t m, const int_t n,
+    const real_t alpha, const real_t *restrict DenseMat, const size_t lda,
+    const int_t *restrict ixB, const real_t *restrict vec_sp, const size_t nnz,
+    real_t *restrict OutputVec
 );
 void tgemv_dense_sp_weighted
 (
-    int_t m, int_t n,
-    real_t alpha[], real_t DenseMat[], size_t lda,
-    int_t ixB[], real_t vec_sp[], size_t nnz,
-    real_t OutputVec[]
+    const int_t m, const int_t n,
+    const real_t *restrict alpha, const real_t *restrict DenseMat, const size_t lda,
+    const int_t *restrict ixB, const real_t *restrict vec_sp, const size_t nnz,
+    real_t *restrict OutputVec
 );
 void tgemv_dense_sp_weighted2
 (
-    int_t m, int_t n,
-    real_t alpha[], real_t alpha2, real_t DenseMat[], size_t lda,
-    int_t ixB[], real_t vec_sp[], size_t nnz,
-    real_t OutputVec[]
+    const int_t m, const int_t n,
+    const real_t *restrict alpha, const real_t alpha2,
+    const real_t *restrict DenseMat, const size_t lda,
+    const int_t *restrict ixB, const real_t *restrict vec_sp, const size_t nnz,
+    real_t *restrict OutputVec
+);
+void tgemv_dense_sp_gram
+(
+    const int_t k,
+    const real_t alpha,
+    const real_t *restrict DenseMat, const size_t lda,
+    const int_t *restrict ixB, const size_t nnz,
+    const real_t *restrict p,
+    real_t *restrict OutputVec
+);
+void tgemv_dense_sp_gram_weighted
+(
+    const int_t k,
+    const real_t *restrict weight, const real_t w_shift,
+    const real_t *restrict DenseMat, const size_t lda,
+    const int_t *restrict ixB, const size_t nnz,
+    const real_t *restrict p,
+    real_t *restrict OutputVec
+);
+void tgemv_dense_sp_residual
+(
+    const int_t k,
+    const real_t alpha,
+    const real_t *restrict weight,
+    const real_t *restrict DenseMat, const size_t lda,
+    const int_t *restrict ixB, const real_t *restrict vec_sp, const size_t nnz,
+    const real_t *restrict a_vec,
+    real_t *restrict OutputVec
+);
+void tgemv_dense_sp_implicit_residual
+(
+    const int_t k,
+    const real_t *restrict DenseMat, const size_t lda,
+    const int_t *restrict ixB, const real_t *restrict vec_sp, const size_t nnz,
+    const real_t *restrict a_vec,
+    real_t *restrict OutputVec
+);
+void tgemv_dense_sp_plus1
+(
+    const int_t k,
+    const real_t *restrict DenseMat, const size_t lda,
+    const int_t *restrict ixB, const real_t *restrict vec_sp, const size_t nnz,
+    real_t *restrict OutputVec
+);
+void indexed_syrk
+(
+    const int_t k,
+    const real_t alpha,
+    const real_t *restrict weight, const real_t w_shift,
+    const real_t *restrict DenseMat, const size_t ldb,
+    const int_t *restrict ixB, const size_t nnz,
+    real_t *restrict A, const size_t lda
 );
 void tgemv_dense_sp_notrans
 (

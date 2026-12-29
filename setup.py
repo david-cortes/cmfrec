@@ -368,6 +368,15 @@ if (force_openblas):
     from Cython.Distutils import build_ext
     build_ext_with_blas = build_ext
 
+no_fused_sparse_dense = (("no-fused-sparse-dense" in sys.argv)
+                         or ("-no-fused-sparse-dense" in sys.argv)
+                         or ("--no-fused-sparse-dense" in sys.argv))
+if no_fused_sparse_dense:
+    sys.argv = [a for a in sys.argv if a not in ("no-fused-sparse-dense", "-no-fused-sparse-dense", "--no-fused-sparse-dense")]
+if os.environ.get('NO_FUSED_SPARSE_DENSE') is not None:
+    no_fused_sparse_dense = True
+extra_sparse_dense_macros = [("NO_FUSED_SPARSE_DENSE", None)] if no_fused_sparse_dense else []
+
 setup(
     name  = "cmfrec",
     packages = ["cmfrec"],
@@ -397,6 +406,7 @@ setup(
                              ("NDEBUG", None),
                              ("USE_FINDBLAS" if use_findblas else "NO_FINDBLAS", None),
                              ("USE_BLAS_SYR" if use_findblas else "AVOID_BLAS_SYR", None)]
+                            + extra_sparse_dense_macros
             ),
         Extension("cmfrec.wrapper_float",
             sources=["cmfrec/cfuns_float.pyx" if use_findblas else "cmfrec/cfuns_float_plusblas.pyx",
@@ -409,6 +419,7 @@ setup(
                              ("NDEBUG", None),
                              ("USE_FINDBLAS" if use_findblas else "NO_FINDBLAS", None),
                              ("USE_BLAS_SYR" if use_findblas else "AVOID_BLAS_SYR", None)]
+                            + extra_sparse_dense_macros
             ),
         ]
 )
