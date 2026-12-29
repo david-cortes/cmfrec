@@ -1743,3 +1743,9 @@ def py_topN(
     )
 
     return outp_ix, outp_score
+
+import ctypes
+
+ctypedef double real_t
+c_real_t = ctypes.c_double
+include "../cmfrec/wrapper_untyped.pxi"
