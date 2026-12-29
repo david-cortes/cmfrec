@@ -1105,11 +1105,8 @@ void factors_explicit_cg
     set_to_zero(r, k);
     real_t a;
     real_t r_old, r_new;
-    real_t pack_buf[CMFREC_PACK_STACK_ELEMS];
-    PackedRows pr_B;
-    pack_dense_rows(&pr_B, B, (size_t)ldb, ixB, nnz, k, pack_buf, CMFREC_PACK_STACK_ELEMS);
 
-    packed_rows_residual(&pr_B, k, 1., weight, B, (size_t)ldb, ixB, Xa, nnz, a_vec, r);
+    tgemv_dense_sp_residual(k, 1., weight, B, (size_t)ldb, ixB, Xa, nnz, a_vec, r);
 
     cblas_taxpy(k, -lam, a_vec, 1, r, 1);
     if (lam != lam_last) r[k-1] -= (lam_last - lam) * a_vec[k-1];
@@ -1118,10 +1115,10 @@ void factors_explicit_cg
 
     #ifdef TEST_CG
     if (r_old <= 1e-15)
-        goto cleanup;
+        return;
     #else
     if (r_old <= 1e-12)
-        goto cleanup;
+        return;
     #endif
 
     copy_arr(r, p, k);
@@ -1129,7 +1126,10 @@ void factors_explicit_cg
     for (int_t cg_step = 0; cg_step < max_cg_steps; cg_step++)
     {
         set_to_zero(Ap, k);
-        packed_rows_gram(&pr_B, k, 1., weight, 0., B, (size_t)ldb, ixB, nnz, p, Ap);
+        if (weight == NULL)
+            tgemv_dense_sp_gram(k, 1., B, (size_t)ldb, ixB, nnz, p, Ap);
+        else
+            tgemv_dense_sp_gram_weighted(k, weight, 0., B, (size_t)ldb, ixB, nnz, p, Ap);
         cblas_taxpy(k, lam, p, 1, Ap, 1);
         if (lam != lam_last) Ap[k-1] += (lam_last - lam) * p[k-1];
 
@@ -1150,9 +1150,6 @@ void factors_explicit_cg
         cblas_taxpy(k, 1., r, 1, p, 1);
         r_old = r_new;
     }
-
-    cleanup:
-    free_packed_rows(&pr_B);
 }
 
 void factors_explicit_pcg
@@ -1174,17 +1171,32 @@ void factors_explicit_pcg
     set_to_zero(r, k);
     real_t a;
     real_t r_old, r_new;
-    real_t pack_buf[CMFREC_PACK_STACK_ELEMS];
-    PackedRows pr_B;
-    pack_dense_rows(&pr_B, B, (size_t)ldb, ixB, nnz, k, pack_buf, CMFREC_PACK_STACK_ELEMS);
 
-    packed_rows_residual(&pr_B, k, 1., weight, B, (size_t)ldb, ixB, Xa, nnz, a_vec, r);
+    tgemv_dense_sp_residual(k, 1., weight, B, (size_t)ldb, ixB, Xa, nnz, a_vec, r);
     cblas_taxpy(k, -lam, a_vec, 1, r, 1);
     if (lam != lam_last) r[k-1] -= (lam_last - lam) * a_vec[k-1];
 
     /* Jacobi (diagonal Hessian) preconditioner */
     set_to_zero(PC, k);
-    packed_rows_add_diag_sq(&pr_B, k, weight, 0., B, (size_t)ldb, ixB, nnz, PC);
+    if (weight == NULL)
+    {
+        for (size_t ix = 0; ix < nnz; ix++)
+        {
+            real_t *restrict B_this = B + (size_t)ixB[ix]*(size_t)ldb;
+            for (int_t kk = 0; kk < k; kk++)
+                PC[kk] = fma_t(B_this[kk], B_this[kk], PC[kk]);
+        }
+    }
+
+    else
+    {
+        for (size_t ix = 0; ix < nnz; ix++)
+        {
+            real_t *restrict B_this = B + (size_t)ixB[ix]*(size_t)ldb;
+            real_t w_this = weight[ix];
+            fma_extra(PC, w_this, B_this, k);
+        }
+    }
     for (int_t ix = 0; ix < k; ix++) PC[ix] += lam;
     if (lam != lam_last) PC[k-1] += (lam_last - lam);
     recipr(PC, k);
@@ -1196,7 +1208,10 @@ void factors_explicit_pcg
     for (int_t cg_step = 0; cg_step < max_cg_steps; cg_step++)
     {
         set_to_zero(Ap, k);
-        packed_rows_gram(&pr_B, k, 1., weight, 0., B, (size_t)ldb, ixB, nnz, p, Ap);
+        if (weight == NULL)
+            tgemv_dense_sp_gram(k, 1., B, (size_t)ldb, ixB, nnz, p, Ap);
+        else
+            tgemv_dense_sp_gram_weighted(k, weight, 0., B, (size_t)ldb, ixB, nnz, p, Ap);
         cblas_taxpy(k, lam, p, 1, Ap, 1);
         if (lam != lam_last) Ap[k-1] += (lam_last - lam) * p[k-1];
 
@@ -1210,8 +1225,6 @@ void factors_explicit_pcg
         cblas_taxpy(k, 1., z, 1, p, 1);
         r_old = r_new;
     }
-
-    free_packed_rows(&pr_B);
 }
 
 void factors_explicit_cg_NA_as_zero_weighted
@@ -1234,16 +1247,11 @@ void factors_explicit_cg_NA_as_zero_weighted
     real_t *restrict wr = r  + k; /* length is 'n' */
     set_to_zero(r, k);
     real_t a;
-    real_t r_old, r_new;
+    real_t r_old, r_new, coef;
 
     bool prefer_BtB = k < n;
     if (precomputedBtB == NULL)
         prefer_BtB = false;
-
-    real_t pack_buf[CMFREC_PACK_STACK_ELEMS];
-    PackedRows pr_B = {0};
-    if (prefer_BtB)
-        pack_dense_rows(&pr_B, B, (size_t)ldb, ixB, nnz, k, pack_buf, CMFREC_PACK_STACK_ELEMS);
 
     if (prefer_BtB)
     {
@@ -1251,8 +1259,19 @@ void factors_explicit_cg_NA_as_zero_weighted
                     -1., precomputedBtB, ld_BtB,
                     a_vec, 1,
                     0., r, 1);
-        packed_rows_na_zero_residual(&pr_B, k, weight, bias_X, bias_X_glob,
-                                     B, (size_t)ldb, ixB, Xa, nnz, a_vec, r);
+        for (size_t ix = 0; ix < nnz; ix++)
+        {
+            coef = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, a_vec, 1);
+            cblas_taxpy(k,
+                        -(weight[ix]-1.)
+                            *
+                        (coef + bias_X_glob + ((bias_X == NULL)?
+                                                0: bias_X[ixB[ix]]))
+                            +
+                        (weight[ix] * Xa[ix]),
+                        B + (size_t)ixB[ix]*(size_t)ldb, 1,
+                        r, 1);
+        }
     }
 
     else
@@ -1295,10 +1314,10 @@ void factors_explicit_cg_NA_as_zero_weighted
 
     #ifdef TEST_CG
     if (r_old <= 1e-15)
-        goto cleanup;
+        return;
     #else
     if (r_old <= 1e-12)
-        goto cleanup;
+        return;
     #endif
 
     for (int_t cg_step = 0; cg_step < max_cg_steps; cg_step++)
@@ -1309,7 +1328,7 @@ void factors_explicit_cg_NA_as_zero_weighted
                         1., precomputedBtB, ld_BtB,
                         p, 1,
                         0., Ap, 1);
-            packed_rows_gram(&pr_B, k, 1., weight, -1., B, (size_t)ldb, ixB, nnz, p, Ap);
+            tgemv_dense_sp_gram_weighted(k, weight, -1., B, (size_t)ldb, ixB, nnz, p, Ap);
         }
 
         else
@@ -1349,9 +1368,6 @@ void factors_explicit_cg_NA_as_zero_weighted
         cblas_taxpy(k, 1., r, 1, p, 1);
         r_old = r_new;
     }
-
-    cleanup:
-    free_packed_rows(&pr_B);
 }
 
 void factors_explicit_pcg_NA_as_zero_weighted
@@ -1393,17 +1409,14 @@ void factors_explicit_pcg_NA_as_zero_weighted
     real_t *restrict PC = z  + k;
     real_t *restrict wr = PC + k; /* length is 'n' */
 
-    bool prefer_BtB = k < n;
-    if (precomputedBtB == NULL)
-        prefer_BtB = false;
-
-    real_t pack_buf[CMFREC_PACK_STACK_ELEMS];
-    PackedRows pr_B = {0};
-    if (prefer_BtB)
-        pack_dense_rows(&pr_B, B, (size_t)ldb, ixB, nnz, k, pack_buf, CMFREC_PACK_STACK_ELEMS);
 
     set_to_zero(PC, k);
-    packed_rows_add_diag_sq(&pr_B, k, weight, -1., B, (size_t)ldb, ixB, nnz, PC);
+    for (size_t ix = 0; ix < nnz; ix++)
+    {
+        real_t *restrict B_this = B + (size_t)ixB[ix]*(size_t)ldb;
+        real_t w_this = weight[ix] - (real_t)1;
+        fma_extra(PC, w_this, B_this, k);
+    }
     for (size_t ix = 0; ix < (size_t)k; ix++)
         PC[ix] += precomputedBtB[ix + ix*ld_BtB];
     for (int_t ix = 0; ix < k; ix++) PC[ix] += lam;
@@ -1413,7 +1426,11 @@ void factors_explicit_pcg_NA_as_zero_weighted
     
     set_to_zero(r, k);
     real_t a;
-    real_t r_old, r_new;
+    real_t r_old, r_new, coef;
+
+    bool prefer_BtB = k < n;
+    if (precomputedBtB == NULL)
+        prefer_BtB = false;
 
     if (prefer_BtB)
     {
@@ -1421,8 +1438,19 @@ void factors_explicit_pcg_NA_as_zero_weighted
                     -1., precomputedBtB, ld_BtB,
                     a_vec, 1,
                     0., r, 1);
-        packed_rows_na_zero_residual(&pr_B, k, weight, bias_X, bias_X_glob,
-                                     B, (size_t)ldb, ixB, Xa, nnz, a_vec, r);
+        for (size_t ix = 0; ix < nnz; ix++)
+        {
+            coef = cblas_tdot(k, B + (size_t)ixB[ix]*(size_t)ldb, 1, a_vec, 1);
+            cblas_taxpy(k,
+                        -(weight[ix]-1.)
+                            *
+                        (coef + bias_X_glob + ((bias_X == NULL)?
+                                                0 : bias_X[ixB[ix]]))
+                            +
+                        (weight[ix] * Xa[ix]),
+                        B + (size_t)ixB[ix]*(size_t)ldb, 1,
+                        r, 1);
+        }
     }
 
     else
@@ -1472,7 +1500,7 @@ void factors_explicit_pcg_NA_as_zero_weighted
                         1., precomputedBtB, ld_BtB,
                         p, 1,
                         0., Ap, 1);
-            packed_rows_gram(&pr_B, k, 1., weight, -1., B, (size_t)ldb, ixB, nnz, p, Ap);
+            tgemv_dense_sp_gram_weighted(k, weight, -1., B, (size_t)ldb, ixB, nnz, p, Ap);
         }
 
         else
@@ -1505,8 +1533,6 @@ void factors_explicit_pcg_NA_as_zero_weighted
         cblas_taxpy(k, 1., z, 1, p, 1);
         r_old = r_new;
     }
-
-    free_packed_rows(&pr_B);
 }
 
 void factors_explicit_cg_dense
@@ -1824,15 +1850,12 @@ void factors_implicit_cg
     real_t *restrict p  = r  + k;
     real_t r_old, r_new;
     real_t a;
-    real_t pack_buf[CMFREC_PACK_STACK_ELEMS];
-    PackedRows pr_B;
-    pack_dense_rows(&pr_B, B, ldb, ixB, nnz, k, pack_buf, CMFREC_PACK_STACK_ELEMS);
 
     cblas_tsymv(CblasRowMajor, CblasUpper, k,
                 -1., precomputedBtB, ld_BtB,
                 a_vec, 1,
                 0., r, 1);
-    packed_rows_implicit_residual(&pr_B, k, B, ldb, ixB, Xa, nnz, a_vec, r);
+    tgemv_dense_sp_implicit_residual(k, B, ldb, ixB, Xa, nnz, a_vec, r);
     cblas_taxpy(k, -lam, a_vec, 1, r, 1);
 
     copy_arr(r, p, k);
@@ -1840,10 +1863,10 @@ void factors_implicit_cg
 
     #ifdef TEST_CG
     if (r_old <= 1e-15)
-        goto cleanup;
+        return;
     #else
     if (r_old <= 1e-12)
-        goto cleanup;
+        return;
     #endif
 
     for (int_t cg_step = 0; cg_step < max_cg_steps; cg_step++)
@@ -1852,7 +1875,7 @@ void factors_implicit_cg
                     1., precomputedBtB, ld_BtB,
                     p, 1,
                     0., Ap, 1);
-        packed_rows_gram(&pr_B, k, 1., Xa, 0., B, ldb, ixB, nnz, p, Ap);
+        tgemv_dense_sp_gram_weighted(k, Xa, 0., B, ldb, ixB, nnz, p, Ap);
         cblas_taxpy(k, lam, p, 1, Ap, 1);
 
         a = r_old / cblas_tdot(k, Ap, 1, p, 1);
@@ -1870,9 +1893,6 @@ void factors_implicit_cg
         cblas_taxpy(k, 1., r, 1, p, 1);
         r_old = r_new;
     }
-
-    cleanup:
-    free_packed_rows(&pr_B);
 }
 
 void factors_implicit_pcg
@@ -1893,12 +1913,14 @@ void factors_implicit_pcg
     real_t *restrict PC = z  + k;
     real_t r_old, r_new;
     real_t a;
-    real_t pack_buf[CMFREC_PACK_STACK_ELEMS];
-    PackedRows pr_B;
-    pack_dense_rows(&pr_B, B, ldb, ixB, nnz, k, pack_buf, CMFREC_PACK_STACK_ELEMS);
 
     set_to_zero(PC, k);
-    packed_rows_add_diag_sq(&pr_B, k, Xa, 0., B, ldb, ixB, nnz, PC);
+    for (size_t ix = 0; ix < nnz; ix++) {
+        real_t *restrict B_this = B + (size_t)ixB[ix]*ldb;
+        real_t w_this = Xa[ix];
+        for (int_t kk = 0; kk < k; kk++)
+            PC[kk] += w_this * square(B_this[kk]);
+    }
     for (size_t ix = 0; ix < (size_t)k; ix++)
         PC[ix] += precomputedBtB[ix + ix*ld_BtB];
     recipr(PC, k);
@@ -1907,7 +1929,7 @@ void factors_implicit_pcg
                 -1., precomputedBtB, ld_BtB,
                 a_vec, 1,
                 0., r, 1);
-    packed_rows_implicit_residual(&pr_B, k, B, ldb, ixB, Xa, nnz, a_vec, r);
+    tgemv_dense_sp_implicit_residual(k, B, ldb, ixB, Xa, nnz, a_vec, r);
     cblas_taxpy(k, -lam, a_vec, 1, r, 1);
 
     mult2(z, r, PC, k);
@@ -1920,7 +1942,7 @@ void factors_implicit_pcg
                     1., precomputedBtB, ld_BtB,
                     p, 1,
                     0., Ap, 1);
-        packed_rows_gram(&pr_B, k, 1., Xa, 0., B, ldb, ixB, nnz, p, Ap);
+        tgemv_dense_sp_gram_weighted(k, Xa, 0., B, ldb, ixB, nnz, p, Ap);
         cblas_taxpy(k, lam, p, 1, Ap, 1);
 
         a = r_old / cblas_tdot(k, Ap, 1, p, 1);
@@ -1933,8 +1955,6 @@ void factors_implicit_pcg
         cblas_taxpy(k, 1., z, 1, p, 1);
         r_old = r_new;
     }
-
-    free_packed_rows(&pr_B);
 }
 
 void factors_implicit_chol

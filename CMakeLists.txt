@@ -144,13 +144,12 @@ else()
     message(STATUS "Making all symbols in the library visible.")
 endif()
 
-### Option (h): Blocked sparse-dense BLAS and fused row updates
-# By default, packs indexed sparse-dense rows for Level-2/3 BLAS (GEMV/SYRK)
-# and fuses 4-row AXPY updates instead of per-nonzero BLAS calls.
-# Set to OFF to use standard per-nonzero BLAS calls.
-option(USE_FUSED_SPARSE_DENSE "Use blocked sparse-dense BLAS packing and fused row updates instead of per-nonzero BLAS calls" ON)
+### Option (h): Fused sparse-dense row updates
+# By default, uses fused 4-row C kernels for sparse-dense AXPY/DOT/SYR updates
+# instead of per-nonzero BLAS calls. Set to OFF to use standard BLAS calls.
+option(USE_FUSED_SPARSE_DENSE "Use fused multi-row sparse-dense C kernels instead of per-nonzero BLAS calls" ON)
 if (NOT USE_FUSED_SPARSE_DENSE)
-    message(STATUS "Disabling blocked/fused sparse-dense kernels; using standard per-nonzero BLAS calls.")
+    message(STATUS "Disabling fused sparse-dense row kernels; using standard BLAS calls.")
     add_compile_definitions(NO_FUSED_SPARSE_DENSE)
 endif()
 

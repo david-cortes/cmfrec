@@ -529,44 +529,26 @@ void tgemv_dense_sp_weighted2
     int_t ixB[], real_t vec_sp[], size_t nnz,
     real_t OutputVec[]
 );
-#ifdef NO_FUSED_SPARSE_DENSE
-#define CMFREC_PACK_STACK_ELEMS 1
-#elif defined(USE_FLOAT)
-#define CMFREC_PACK_STACK_ELEMS 16384
-#else
-#define CMFREC_PACK_STACK_ELEMS 8192
-#endif
-
-typedef struct PackedRows {
-    real_t *data;
-    real_t *tmp;
-    real_t *heap;
-    size_t nnz;
-    int_t k;
-} PackedRows;
-
-void pack_dense_rows
+void tgemv_dense_sp_gram
 (
-    PackedRows *pr,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], size_t nnz, int_t k,
-    real_t stack_buf[], size_t stack_elems
-);
-void free_packed_rows(PackedRows *pr);
-void packed_rows_gram
-(
-    const PackedRows *pr,
     int_t k,
     real_t alpha,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], size_t nnz,
+    const real_t p[],
+    real_t OutputVec[]
+);
+void tgemv_dense_sp_gram_weighted
+(
+    int_t k,
     const real_t weight[], real_t w_shift,
     const real_t DenseMat[], size_t lda,
     const int_t ixB[], size_t nnz,
     const real_t p[],
     real_t OutputVec[]
 );
-void packed_rows_residual
+void tgemv_dense_sp_residual
 (
-    const PackedRows *pr,
     int_t k,
     real_t alpha,
     const real_t weight[],
@@ -575,34 +557,13 @@ void packed_rows_residual
     const real_t a_vec[],
     real_t OutputVec[]
 );
-void packed_rows_implicit_residual
+void tgemv_dense_sp_implicit_residual
 (
-    const PackedRows *pr,
     int_t k,
     const real_t DenseMat[], size_t lda,
     const int_t ixB[], const real_t vec_sp[], size_t nnz,
     const real_t a_vec[],
     real_t OutputVec[]
-);
-void packed_rows_na_zero_residual
-(
-    const PackedRows *pr,
-    int_t k,
-    const real_t weight[],
-    const real_t bias_X[], real_t bias_X_glob,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], const real_t vec_sp[], size_t nnz,
-    const real_t a_vec[],
-    real_t OutputVec[]
-);
-void packed_rows_add_diag_sq
-(
-    const PackedRows *pr,
-    int_t k,
-    const real_t weight[], real_t w_shift,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], size_t nnz,
-    real_t PC[]
 );
 void tgemv_dense_sp_plus1
 (

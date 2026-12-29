@@ -2142,22 +2142,6 @@ void collective_block_cg
     real_t *restrict wr = NULL;
     if (Xa_dense == NULL && NA_as_zero_X && weight != NULL)
         wr = r + k_totA;  /* has length 'n' */
-
-    real_t pack_buf[CMFREC_PACK_STACK_ELEMS];
-    PackedRows pr_B = {0}, pr_C = {0};
-    {
-        size_t stack_used = 0;
-        if (Xa_dense == NULL && (!NA_as_zero_X || (weight != NULL && precomputedBtB != NULL && (k + k_main < n || precondition_cg)))) {
-            pack_dense_rows(&pr_B, B + k_item, (size_t)ldb, ixB, nnz, k + k_main,
-                            pack_buf, CMFREC_PACK_STACK_ELEMS);
-            if (pr_B.data != NULL && pr_B.heap == NULL)
-                stack_used = pr_B.nnz * ((size_t)pr_B.k + (size_t)1);
-        }
-        if (u_vec == NULL && !NA_as_zero_U && u_vec_sp != NULL) {
-            pack_dense_rows(&pr_C, C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, k_user + k,
-                            pack_buf + stack_used, CMFREC_PACK_STACK_ELEMS - stack_used);
-        }
-    }
     
     /* preconditioner */
     real_t *restrict z  = NULL;
@@ -2221,13 +2205,32 @@ void collective_block_cg
             }
 
             if (weight != NULL) {
-                packed_rows_add_diag_sq(&pr_B, k + k_main, weight, -1.,
-                                        B + k_item, (size_t)ldb, ixB, nnz, PC + k_user);
+                for (size_t ix = 0; ix < nnz; ix++) {
+                    real_t *restrict B_this
+                            = B + (size_t)k_item + (size_t)ixB[ix]*(size_t)ldb;
+                    real_t w_this = weight[ix] - 1.;
+                    fma_extra(PC + k_user, w_this, B_this, k+k_main);
+                }
             }
         }
         else {
-            packed_rows_add_diag_sq(&pr_B, k + k_main, weight, 0.,
-                                    B + k_item, (size_t)ldb, ixB, nnz, PC + k_user);
+            if (weight == NULL) {
+                for (size_t ix = 0; ix < nnz; ix++) {
+                    real_t *restrict B_this
+                            = B + (size_t)k_item + (size_t)ixB[ix]*(size_t)ldb;
+                    for (int_t kk = 0; kk < k+k_main; kk++)
+                        PC[k_user + kk]
+                            = fma_t(B_this[kk], B_this[kk],PC[k_user + kk]);
+                }
+            }
+            else {
+                for (size_t ix = 0; ix < nnz; ix++) {
+                    real_t *restrict B_this
+                            = B + (size_t)k_item + (size_t)ixB[ix]*(size_t)ldb;
+                    real_t w_this = weight[ix];
+                    fma_extra(PC + k_user, w_this, B_this, k+k_main);
+                }
+            }
         }
 
         
@@ -2261,8 +2264,11 @@ void collective_block_cg
             }
         }
         else if (u_vec_sp != NULL) {
-            packed_rows_add_diag_sq(&pr_C, k_user + k, NULL, 0.,
-                                    C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, PC);
+            for (size_t ix = 0; ix < nnz_u_vec; ix++) {
+                real_t *restrict C_this =C+(size_t)u_vec_ixB[ix]*(size_t)k_totC;
+                for (int_t kk = 0; kk < k_user+k; kk++)
+                    PC[kk] = fma_t(C_this[kk], C_this[kk], PC[kk]);
+            }
         }
 
 
@@ -2413,9 +2419,25 @@ void collective_block_cg
                             -1., precomputedBtB, ld_BtB,
                             a_vec + k_user, 1,
                             0., r + k_user, 1);
-                packed_rows_na_zero_residual(&pr_B, k + k_main, weight, bias_X, bias_X_glob,
-                                             B + k_item, (size_t)ldb, ixB, Xa, nnz,
-                                             a_vec + k_user, r + k_user);
+                for (size_t ix = 0; ix < nnz; ix++)
+                {
+                    coef = cblas_tdot(k + k_main,
+                                      B
+                                        + (size_t)k_item
+                                        + (size_t)ixB[ix]*(size_t)ldb, 1,
+                                      a_vec + k_user, 1);
+                    cblas_taxpy(k + k_main,
+                                -(weight[ix]-1.)
+                                    *
+                                (coef + bias_X_glob + ((bias_X == NULL)?
+                                                        0 : bias_X[ixB[ix]]))
+                                    +
+                                (weight[ix] * Xa[ix]),
+                                B
+                                    + (size_t)k_item
+                                    + (size_t)ixB[ix]*(size_t)ldb, 1,
+                                r + k_user, 1);
+                }
             }
 
             else
@@ -2453,7 +2475,7 @@ void collective_block_cg
 
     else
     {
-        packed_rows_residual(&pr_B, k + k_main, 1., weight, B + k_item, (size_t)ldb, ixB, Xa, nnz, a_vec + k_user, r + k_user);
+        tgemv_dense_sp_residual(k + k_main, 1., weight, B + k_item, (size_t)ldb, ixB, Xa, nnz, a_vec + k_user, r + k_user);
     }
 
     /* t(C)*t(U) - t(C)*C*a */
@@ -2550,7 +2572,7 @@ void collective_block_cg
 
     else if (u_vec_sp != NULL)
     {
-        packed_rows_residual(&pr_C, k_user + k, w_user, NULL, C, (size_t)k_totC, u_vec_ixB, u_vec_sp, nnz_u_vec, a_vec, r);
+        tgemv_dense_sp_residual(k_user + k, w_user, NULL, C, (size_t)k_totC, u_vec_ixB, u_vec_sp, nnz_u_vec, a_vec, r);
     }
 
     /* t(Bi)*t(Xi) - t(Bi)*Bi*a */
@@ -2589,10 +2611,10 @@ void collective_block_cg
 
         #ifdef TEST_CG
         if (r_old <= 1e-15)
-            goto cleanup;
+            return;
         #else
         if (r_old <= 1e-12)
-            goto cleanup;
+            return;
         #endif
     }
     else {
@@ -2638,7 +2660,7 @@ void collective_block_cg
                             1., precomputedBtB, ld_BtB,
                             pp + k_user, 1,
                             0., Ap + k_user, 1);
-                packed_rows_gram(&pr_B, k + k_main, 1., weight, -1., B + k_item, (size_t)ldb, ixB, nnz, pp + k_user, Ap + k_user);
+                tgemv_dense_sp_gram_weighted(k + k_main, weight, -1., B + k_item, (size_t)ldb, ixB, nnz, pp + k_user, Ap + k_user);
             }
 
             else
@@ -2698,7 +2720,10 @@ void collective_block_cg
 
         else
         {
-            packed_rows_gram(&pr_B, k + k_main, 1., weight, 0., B + k_item, (size_t)ldb, ixB, nnz, pp + k_user, Ap + k_user);
+            if (weight == NULL)
+                tgemv_dense_sp_gram(k + k_main, 1., B + k_item, (size_t)ldb, ixB, nnz, pp + k_user, Ap + k_user);
+            else
+                tgemv_dense_sp_gram_weighted(k + k_main, weight, 0., B + k_item, (size_t)ldb, ixB, nnz, pp + k_user, Ap + k_user);
         }
 
         /* t(C)*C*p */
@@ -2756,7 +2781,7 @@ void collective_block_cg
 
         else if (u_vec_sp != NULL)
         {
-            packed_rows_gram(&pr_C, k_user + k, w_user, NULL, 0., C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, pp, Ap);
+            tgemv_dense_sp_gram(k_user + k, w_user, C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, pp, Ap);
         }
 
         /* t(Bi)*Bi*p */
@@ -2800,10 +2825,6 @@ void collective_block_cg
         
         r_old = r_new;
     }
-
-    cleanup:
-    free_packed_rows(&pr_B);
-    free_packed_rows(&pr_C);
 }
 
 
@@ -2850,20 +2871,6 @@ void collective_block_cg_implicit
         NA_as_zero_U = false;
     }
 
-    real_t pack_buf[CMFREC_PACK_STACK_ELEMS];
-    PackedRows pr_B = {0}, pr_C = {0};
-    {
-        size_t stack_used = 0;
-        pack_dense_rows(&pr_B, B + k_item, ldb, ixB, nnz, k + k_main,
-                        pack_buf, CMFREC_PACK_STACK_ELEMS);
-        if (pr_B.data != NULL && pr_B.heap == NULL)
-            stack_used = pr_B.nnz * ((size_t)pr_B.k + (size_t)1);
-        if (u_vec == NULL && !NA_as_zero_U && u_vec_sp != NULL) {
-            pack_dense_rows(&pr_C, C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, k_user + k,
-                            pack_buf + stack_used, CMFREC_PACK_STACK_ELEMS - stack_used);
-        }
-    }
-
     /* preconditioner */
     real_t *restrict z  = NULL;
     real_t *restrict PC = NULL;
@@ -2883,7 +2890,11 @@ void collective_block_cg_implicit
         PC = z + k_totA;
         set_to_zero(PC, k_totA);
         
-        packed_rows_add_diag_sq(&pr_B, k + k_main, Xa, 0., B + k_item, ldb, ixB, nnz, PC + k_user);
+        for (size_t ix = 0; ix < nnz; ix++) {
+            real_t *restrict B_this = B + (size_t)k_item + (size_t)ixB[ix]*ldb;
+            real_t w_this = Xa[ix];
+            fma_extra(PC + k_user, w_this, B_this, k+k_main);
+        }
 
         if (u_vec != NULL && cnt_NA_u == 0) {
             for (size_t ix = 0; ix < (size_t)p; ix++) {
@@ -2906,7 +2917,11 @@ void collective_block_cg_implicit
                 PC[kk] += precomputedCtC[kk + kk*k_totC];
         }
         else if (u_vec_sp != NULL) {
-            packed_rows_add_diag_sq(&pr_C, k_user + k, NULL, 0., C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, PC);
+            for (size_t ix = 0; ix < nnz_u_vec; ix++) {
+                real_t *restrict C_this =C+(size_t)u_vec_ixB[ix]*(size_t)k_totC;
+                for (int_t kk = 0; kk < k_user+k; kk++)
+                    PC[kk] = fma_t(C_this[kk], C_this[kk], PC[kk]);
+            }
         }
 
         for (size_t ix = 0; ix < (size_t)(k+k_main); ix++)
@@ -2922,7 +2937,7 @@ void collective_block_cg_implicit
                 -1., precomputedBtB, ld_BtB,
                 a_vec + k_user, 1,
                 0., r + k_user, 1);
-    packed_rows_implicit_residual(&pr_B, k + k_main, B + k_item, ldb, ixB, Xa, nnz, a_vec + k_user, r + k_user);
+    tgemv_dense_sp_implicit_residual(k + k_main, B + k_item, ldb, ixB, Xa, nnz, a_vec + k_user, r + k_user);
 
     /* t(C)*t(U) - t(C)*C*a */
     if (u_vec != NULL && cnt_NA_u == 0)
@@ -3018,7 +3033,7 @@ void collective_block_cg_implicit
 
     else if (u_vec_sp != NULL)
     {
-        packed_rows_residual(&pr_C, k_user + k, w_user, NULL, C, (size_t)k_totC, u_vec_ixB, u_vec_sp, nnz_u_vec, a_vec, r);
+        tgemv_dense_sp_residual(k_user + k, w_user, NULL, C, (size_t)k_totC, u_vec_ixB, u_vec_sp, nnz_u_vec, a_vec, r);
     }
 
     /* diag(lam) */
@@ -3031,10 +3046,10 @@ void collective_block_cg_implicit
 
         #ifdef TEST_CG
         if (r_old <= 1e-15)
-            goto cleanup;
+            return;
         #else
         if (r_old <= 1e-12)
-            goto cleanup;
+            return;
         #endif
     }
 
@@ -3053,7 +3068,7 @@ void collective_block_cg_implicit
                     1., precomputedBtB, ld_BtB,
                     pp + k_user, 1,
                     0., Ap + k_user, 1);
-        packed_rows_gram(&pr_B, k + k_main, 1., Xa, 0., B + k_item, ldb, ixB, nnz, pp + k_user, Ap + k_user);
+        tgemv_dense_sp_gram_weighted(k + k_main, Xa, 0., B + k_item, ldb, ixB, nnz, pp + k_user, Ap + k_user);
 
         /* t(C)*C*p */
         if ((u_vec != NULL && cnt_NA_u == 0) ||
@@ -3110,7 +3125,7 @@ void collective_block_cg_implicit
 
         else if (u_vec_sp != NULL)
         {
-            packed_rows_gram(&pr_C, k_user + k, w_user, NULL, 0., C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, pp, Ap);
+            tgemv_dense_sp_gram(k_user + k, w_user, C, (size_t)k_totC, u_vec_ixB, nnz_u_vec, pp, Ap);
         }
 
         /* diag(lam) */
@@ -3144,9 +3159,6 @@ void collective_block_cg_implicit
         r_old = r_new;
     }
 
-    cleanup:
-    free_packed_rows(&pr_B);
-    free_packed_rows(&pr_C);
 }
 
 /*******************************************************************************

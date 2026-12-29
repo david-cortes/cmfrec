@@ -1140,138 +1140,107 @@ real_t sum_sq_div_w(real_t *restrict arr, real_t *restrict w, size_t n, bool com
 #define fast_fma_t(a, b, c) ((a) * (b) + (c))
 #endif
 
-static inline void syr_single_row
-(
-    const int_t k, const real_t alpha,
-    const real_t *restrict x,
-    real_t *restrict A, const size_t lda
-)
-{
-    #ifdef AVOID_BLAS_SYR
-    custom_syr(k, alpha, x, A, (int_t)lda);
-    #else
-    cblas_tsyr(CblasRowMajor, CblasUpper, k, alpha, x, 1, A, (int_t)lda);
-    #endif
-}
-
 #ifndef NO_FUSED_SPARSE_DENSE
-
-#define CMFREC_PACK_MIN_NNZ 8
-#define CMFREC_SYRK_MIN_WORK ((size_t)400)
-#define CMFREC_PACK_MAX_HEAP_ELEMS ((size_t)262144)
-
-static inline void flush_syrk_block
+/* Only the row addresses are indirect. Each inner loop walks contiguous data. */
+static inline void indexed_rows_4
 (
-    const int_t k, const real_t alpha,
-    const real_t *buf, const size_t n_rows,
-    real_t *A, const size_t lda
+    const real_t DenseMat[], size_t lda, const int_t ixB[],
+    const real_t *x[4]
 )
 {
-    if (n_rows == 0)
-        return;
-    if (n_rows >= 2 && (n_rows >= CMFREC_SYRK_MIN_WORK ||
-                        (size_t)k >= CMFREC_SYRK_MIN_WORK ||
-                        n_rows * (size_t)k >= CMFREC_SYRK_MIN_WORK)) {
-        cblas_tsyrk(CblasRowMajor, CblasUpper, CblasTrans,
-                    k, (int_t)n_rows, alpha, buf, k, (real_t)1, A, (int_t)lda);
-    } else {
-        for (size_t t = 0; t < n_rows; t++)
-            syr_single_row(k, alpha, buf + t * (size_t)k, A, lda);
-    }
+    for (int u = 0; u < 4; u++)
+        x[u] = DenseMat + (size_t)ixB[u] * lda;
 }
 
-/* Fused 4-row sparse-to-dense axpy helper reducing destination vector traffic
-   and avoiding per-nonzero BLAS dispatch. */
+/* Share one load and store of y across four AXPYs, in input order.
+   The SIMD directive also covers the short rows of the triangular update. */
 static inline void axpy_dense_row_4
 (
-    const int_t n,
-    const real_t a[4],
-    const real_t *x0,
-    const real_t *x1,
-    const real_t *x2,
-    const real_t *x3,
+    int_t n, const real_t a[4],
+    const real_t *x0, const real_t *x1,
+    const real_t *x2, const real_t *x3,
     real_t *restrict y
 )
 {
-    const real_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+    #if defined(_OPENMP) && _OPENMP >= 201307
+    #pragma omp simd
+    #endif
     for (int_t j = 0; j < n; j++) {
         real_t acc = y[j];
-        acc = fast_fma_t(a0, x0[j], acc);
-        acc = fast_fma_t(a1, x1[j], acc);
-        acc = fast_fma_t(a2, x2[j], acc);
-        acc = fast_fma_t(a3, x3[j], acc);
+        acc = fast_fma_t(a[0], x0[j], acc);
+        acc = fast_fma_t(a[1], x1[j], acc);
+        acc = fast_fma_t(a[2], x2[j], acc);
+        acc = fast_fma_t(a[3], x3[j], acc);
         y[j] = acc;
     }
 }
 
-#endif /* !NO_FUSED_SPARSE_DENSE */
-
-void pack_dense_rows
+/* Share p across the four reductions. Keep += so the compiler can recognize
+   the reductions and contract the products into vector FMAs. */
+static inline void dot_dense_row_4
 (
-    PackedRows *pr,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], size_t nnz, int_t k,
-    real_t stack_buf[], size_t stack_elems
+    int_t k, const real_t *x[4], const real_t p[], real_t a[4]
 )
 {
-    pr->data = NULL;
-    pr->tmp  = NULL;
-    pr->heap = NULL;
-    pr->nnz  = 0;
-    pr->k    = 0;
-
-    #ifdef NO_FUSED_SPARSE_DENSE
-    (void)DenseMat; (void)lda; (void)ixB; (void)nnz; (void)k;
-    (void)stack_buf; (void)stack_elems;
-    return;
-    #else
-    if (k <= 0 || nnz < CMFREC_PACK_MIN_NNZ)
-        return;
-
-    const size_t stride = (size_t)k + (size_t)1;
-    if (nnz > (size_t)INT_MAX || nnz > SIZE_MAX / stride)
-        return;
-    const size_t need = nnz * stride;
-
-    if (stack_buf != NULL && need <= stack_elems) {
-        pr->data = stack_buf;
-        pr->tmp  = stack_buf + nnz * (size_t)k;
-    } else if (need <= CMFREC_PACK_MAX_HEAP_ELEMS) {
-        pr->heap = (real_t*)malloc(need * sizeof(real_t));
-        if (pr->heap == NULL)
-            return;
-        pr->data = pr->heap;
-        pr->tmp  = pr->heap + nnz * (size_t)k;
-    } else {
-        return;
-    }
-
-    const size_t row_bytes = (size_t)k * sizeof(real_t);
-    for (size_t ix = 0; ix < nnz; ix++)
-        memcpy(pr->data + ix * (size_t)k, DenseMat + (size_t)ixB[ix] * lda, row_bytes);
-    pr->nnz = nnz;
-    pr->k   = k;
+    #if defined(__clang__) && defined(CLANG_FP_REASSOCIATE) && !defined(_OPENMP)
+    #pragma clang fp reassociate(on)
     #endif
-}
-
-void free_packed_rows(PackedRows *pr)
-{
-    if (pr->heap != NULL) {
-        free(pr->heap);
-        pr->heap = NULL;
+    /* Load the pointers before the reduction so GCC can vectorize float too. */
+    const real_t *x0 = x[0], *x1 = x[1], *x2 = x[2], *x3 = x[3];
+    real_t s0 = 0., s1 = 0., s2 = 0., s3 = 0.;
+    #if defined(_OPENMP) && _OPENMP >= 201307
+    #pragma omp simd reduction(+:s0,s1,s2,s3)
+    #endif
+    for (int_t j = 0; j < k; j++) {
+        s0 += x0[j] * p[j];
+        s1 += x1[j] * p[j];
+        s2 += x2[j] * p[j];
+        s3 += x3[j] * p[j];
     }
-    pr->data = NULL;
-    pr->tmp  = NULL;
-    pr->nnz  = 0;
-    pr->k    = 0;
+    a[0] = s0;
+    a[1] = s1;
+    a[2] = s2;
+    a[3] = s3;
 }
+#endif
 
-/* OutputVec += sum_{ix=0}^{nnz-1} (alpha * (w[ix] + w_shift) * dot(x_ix, p)) * x_ix */
-void packed_rows_gram
+/* Accumulate alpha * B^T B p for the indexed rows of B. */
+void tgemv_dense_sp_gram
 (
-    const PackedRows *pr,
     int_t k,
     real_t alpha,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], size_t nnz,
+    const real_t p[],
+    real_t OutputVec[]
+)
+{
+    if (k <= 0 || nnz == 0)
+        return;
+    size_t ix = 0;
+    #ifndef NO_FUSED_SPARSE_DENSE
+    for (; nnz - ix >= 4; ix += 4) {
+        const real_t *x[4];
+        real_t a[4];
+        indexed_rows_4(DenseMat, lda, ixB + ix, x);
+        dot_dense_row_4(k, x, p, a);
+        if (alpha != 1.)
+            for (int u = 0; u < 4; u++)
+                a[u] *= alpha;
+        axpy_dense_row_4(k, a, x[0], x[1], x[2], x[3], OutputVec);
+    }
+    #endif
+    for (; ix < nnz; ix++) {
+        const real_t *x = DenseMat + (size_t)ixB[ix] * lda;
+        real_t d = cblas_tdot(k, x, 1, p, 1);
+        cblas_taxpy(k, alpha * d, x, 1, OutputVec, 1);
+    }
+}
+
+/* Accumulate B^T diag(weight + w_shift) B p for the indexed rows of B. */
+void tgemv_dense_sp_gram_weighted
+(
+    int_t k,
     const real_t weight[], real_t w_shift,
     const real_t DenseMat[], size_t lda,
     const int_t ixB[], size_t nnz,
@@ -1281,49 +1250,28 @@ void packed_rows_gram
 {
     if (k <= 0 || nnz == 0)
         return;
-    if (pr != NULL && pr->data != NULL) {
-        const int_t m = (int_t)pr->nnz;
-        cblas_tgemv(CblasRowMajor, CblasNoTrans, m, k,
-                    (real_t)1, pr->data, k, p, 1, (real_t)0, pr->tmp, 1);
-        if (weight != NULL) {
-            if (w_shift == (real_t)0) {
-                for (size_t ix = 0; ix < pr->nnz; ix++)
-                    pr->tmp[ix] *= weight[ix];
-            } else {
-                for (size_t ix = 0; ix < pr->nnz; ix++)
-                    pr->tmp[ix] *= (weight[ix] + w_shift);
-            }
-        }
-        cblas_tgemv(CblasRowMajor, CblasTrans, m, k,
-                    alpha, pr->data, k, pr->tmp, 1, (real_t)1, OutputVec, 1);
-        return;
+    size_t ix = 0;
+    #ifndef NO_FUSED_SPARSE_DENSE
+    for (; nnz - ix >= 4; ix += 4) {
+        const real_t *x[4];
+        real_t a[4];
+        indexed_rows_4(DenseMat, lda, ixB + ix, x);
+        dot_dense_row_4(k, x, p, a);
+        for (int u = 0; u < 4; u++)
+            a[u] *= weight[ix + u] + w_shift;
+        axpy_dense_row_4(k, a, x[0], x[1], x[2], x[3], OutputVec);
     }
-
-    if (weight == NULL) {
-        for (size_t ix = 0; ix < nnz; ix++) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-            real_t coef = cblas_tdot(k, x0, 1, p, 1);
-            cblas_taxpy(k, alpha * coef, x0, 1, OutputVec, 1);
-        }
-    } else if (w_shift == (real_t)0) {
-        for (size_t ix = 0; ix < nnz; ix++) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-            real_t coef = cblas_tdot(k, x0, 1, p, 1) * weight[ix];
-            cblas_taxpy(k, alpha * coef, x0, 1, OutputVec, 1);
-        }
-    } else {
-        for (size_t ix = 0; ix < nnz; ix++) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-            real_t coef = cblas_tdot(k, x0, 1, p, 1) * (weight[ix] + w_shift);
-            cblas_taxpy(k, alpha * coef, x0, 1, OutputVec, 1);
-        }
+    #endif
+    for (; ix < nnz; ix++) {
+        const real_t *x = DenseMat + (size_t)ixB[ix] * lda;
+        real_t d = cblas_tdot(k, x, 1, p, 1);
+        cblas_taxpy(k, d * (weight[ix] + w_shift), x, 1, OutputVec, 1);
     }
 }
 
-/* OutputVec += sum_{ix=0}^{nnz-1} (alpha * w[ix] * (vec_sp[ix] - dot(x_ix, a_vec))) * x_ix */
-void packed_rows_residual
+/* Accumulate the residual for explicit feedback. */
+void tgemv_dense_sp_residual
 (
-    const PackedRows *pr,
     int_t k,
     real_t alpha,
     const real_t weight[],
@@ -1335,34 +1283,31 @@ void packed_rows_residual
 {
     if (k <= 0 || nnz == 0)
         return;
-    if (pr != NULL && pr->data != NULL) {
-        const int_t m = (int_t)pr->nnz;
-        cblas_tgemv(CblasRowMajor, CblasNoTrans, m, k,
-                    (real_t)-1, pr->data, k, a_vec, 1, (real_t)0, pr->tmp, 1);
-        if (weight == NULL) {
-            for (size_t ix = 0; ix < pr->nnz; ix++)
-                pr->tmp[ix] += vec_sp[ix];
-        } else {
-            for (size_t ix = 0; ix < pr->nnz; ix++)
-                pr->tmp[ix] = (pr->tmp[ix] + vec_sp[ix]) * weight[ix];
+    size_t ix = 0;
+    #ifndef NO_FUSED_SPARSE_DENSE
+    for (; nnz - ix >= 4; ix += 4) {
+        const real_t *x[4];
+        real_t a[4];
+        indexed_rows_4(DenseMat, lda, ixB + ix, x);
+        dot_dense_row_4(k, x, a_vec, a);
+        for (int u = 0; u < 4; u++) {
+            real_t w = (weight == NULL)? alpha : alpha * weight[ix + u];
+            a[u] = w * (vec_sp[ix + u] - a[u]);
         }
-        cblas_tgemv(CblasRowMajor, CblasTrans, m, k,
-                    alpha, pr->data, k, pr->tmp, 1, (real_t)1, OutputVec, 1);
-        return;
+        axpy_dense_row_4(k, a, x[0], x[1], x[2], x[3], OutputVec);
     }
-
-    for (size_t ix = 0; ix < nnz; ix++) {
-        const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-        real_t coef = vec_sp[ix] - cblas_tdot(k, x0, 1, a_vec, 1);
-        if (weight != NULL) coef *= weight[ix];
-        cblas_taxpy(k, alpha * coef, x0, 1, OutputVec, 1);
+    #endif
+    for (; ix < nnz; ix++) {
+        const real_t *x = DenseMat + (size_t)ixB[ix] * lda;
+        real_t d = cblas_tdot(k, x, 1, a_vec, 1);
+        real_t w = (weight == NULL)? alpha : alpha * weight[ix];
+        cblas_taxpy(k, w * (vec_sp[ix] - d), x, 1, OutputVec, 1);
     }
 }
 
-/* OutputVec += sum_{ix=0}^{nnz-1} (-(dot(x_ix, a_vec) - 1) * vec_sp[ix] - dot) * x_ix */
-void packed_rows_implicit_residual
+/* Accumulate the residual for implicit feedback. */
+void tgemv_dense_sp_implicit_residual
 (
-    const PackedRows *pr,
     int_t k,
     const real_t DenseMat[], size_t lda,
     const int_t ixB[], const real_t vec_sp[], size_t nnz,
@@ -1372,118 +1317,26 @@ void packed_rows_implicit_residual
 {
     if (k <= 0 || nnz == 0)
         return;
-    if (pr != NULL && pr->data != NULL) {
-        const int_t m = (int_t)pr->nnz;
-        cblas_tgemv(CblasRowMajor, CblasNoTrans, m, k,
-                    (real_t)1, pr->data, k, a_vec, 1, (real_t)0, pr->tmp, 1);
-        for (size_t ix = 0; ix < pr->nnz; ix++) {
-            const real_t d = pr->tmp[ix];
-            pr->tmp[ix] = -(d - (real_t)1) * vec_sp[ix] - d;
-        }
-        cblas_tgemv(CblasRowMajor, CblasTrans, m, k,
-                    (real_t)1, pr->data, k, pr->tmp, 1, (real_t)1, OutputVec, 1);
-        return;
+    size_t ix = 0;
+    #ifndef NO_FUSED_SPARSE_DENSE
+    for (; nnz - ix >= 4; ix += 4) {
+        const real_t *x[4];
+        real_t a[4];
+        indexed_rows_4(DenseMat, lda, ixB + ix, x);
+        dot_dense_row_4(k, x, a_vec, a);
+        for (int u = 0; u < 4; u++)
+            a[u] = (1. - a[u]) * vec_sp[ix + u] - a[u];
+        axpy_dense_row_4(k, a, x[0], x[1], x[2], x[3], OutputVec);
     }
-
-    for (size_t ix = 0; ix < nnz; ix++) {
-        const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-        real_t d0 = cblas_tdot(k, x0, 1, a_vec, 1);
-        cblas_taxpy(k, -(d0 - (real_t)1) * vec_sp[ix] - d0, x0, 1, OutputVec, 1);
-    }
-}
-
-/* OutputVec += sum_{ix=0}^{nnz-1} (-(w[ix]-1)*(dot(x_ix, a_vec) + bias) + w[ix]*vec_sp[ix]) * x_ix */
-void packed_rows_na_zero_residual
-(
-    const PackedRows *pr,
-    int_t k,
-    const real_t weight[],
-    const real_t bias_X[], real_t bias_X_glob,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], const real_t vec_sp[], size_t nnz,
-    const real_t a_vec[],
-    real_t OutputVec[]
-)
-{
-    if (k <= 0 || nnz == 0)
-        return;
-    if (pr != NULL && pr->data != NULL) {
-        const int_t m = (int_t)pr->nnz;
-        cblas_tgemv(CblasRowMajor, CblasNoTrans, m, k,
-                    (real_t)1, pr->data, k, a_vec, 1, (real_t)0, pr->tmp, 1);
-        if (bias_X == NULL) {
-            for (size_t ix = 0; ix < pr->nnz; ix++)
-                pr->tmp[ix] = -(weight[ix] - (real_t)1) * (pr->tmp[ix] + bias_X_glob)
-                              + (weight[ix] * vec_sp[ix]);
-        } else {
-            for (size_t ix = 0; ix < pr->nnz; ix++)
-                pr->tmp[ix] = -(weight[ix] - (real_t)1) * (pr->tmp[ix] + bias_X_glob + bias_X[ixB[ix]])
-                              + (weight[ix] * vec_sp[ix]);
-        }
-        cblas_tgemv(CblasRowMajor, CblasTrans, m, k,
-                    (real_t)1, pr->data, k, pr->tmp, 1, (real_t)1, OutputVec, 1);
-        return;
-    }
-
-    for (size_t ix = 0; ix < nnz; ix++) {
-        const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-        real_t coef = cblas_tdot(k, x0, 1, a_vec, 1);
-        cblas_taxpy(k,
-                    -(weight[ix] - (real_t)1)
-                        * (coef + bias_X_glob + ((bias_X == NULL) ? (real_t)0 : bias_X[ixB[ix]]))
-                        + (weight[ix] * vec_sp[ix]),
-                    x0, 1, OutputVec, 1);
+    #endif
+    for (; ix < nnz; ix++) {
+        const real_t *x = DenseMat + (size_t)ixB[ix] * lda;
+        real_t d = cblas_tdot(k, x, 1, a_vec, 1);
+        cblas_taxpy(k, (1. - d) * vec_sp[ix] - d, x, 1, OutputVec, 1);
     }
 }
 
-/* PC[kk] += sum_{ix=0}^{nnz-1} (w[ix] + w_shift) * x_ix[kk]^2 */
-void packed_rows_add_diag_sq
-(
-    const PackedRows *pr,
-    int_t k,
-    const real_t weight[], real_t w_shift,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], size_t nnz,
-    real_t PC[]
-)
-{
-    if (k <= 0 || nnz == 0)
-        return;
-    if (pr != NULL && pr->data != NULL) {
-        if (weight == NULL) {
-            for (size_t ix = 0; ix < pr->nnz; ix++) {
-                const real_t *restrict row = pr->data + ix * (size_t)k;
-                for (int_t kk = 0; kk < k; kk++)
-                    PC[kk] = fast_fma_t(row[kk], row[kk], PC[kk]);
-            }
-        } else {
-            for (size_t ix = 0; ix < pr->nnz; ix++) {
-                const real_t *restrict row = pr->data + ix * (size_t)k;
-                real_t w_this = (w_shift == (real_t)0) ? weight[ix] : (weight[ix] + w_shift);
-                for (int_t kk = 0; kk < k; kk++)
-                    PC[kk] = fast_fma_t(w_this * row[kk], row[kk], PC[kk]);
-            }
-        }
-        return;
-    }
-
-    if (weight == NULL) {
-        for (size_t ix = 0; ix < nnz; ix++) {
-            const real_t *restrict row = DenseMat + (size_t)ixB[ix] * lda;
-            for (int_t kk = 0; kk < k; kk++)
-                PC[kk] = fast_fma_t(row[kk], row[kk], PC[kk]);
-        }
-    } else {
-        for (size_t ix = 0; ix < nnz; ix++) {
-            const real_t *restrict row = DenseMat + (size_t)ixB[ix] * lda;
-            real_t w_this = (w_shift == (real_t)0) ? weight[ix] : (weight[ix] + w_shift);
-            for (int_t kk = 0; kk < k; kk++)
-                PC[kk] = fast_fma_t(w_this * row[kk], row[kk], PC[kk]);
-        }
-    }
-}
-
-/* OutputVec += sum_{ix=0}^{nnz-1} (vec_sp[ix] + 1) * DenseMat[ixB[ix]] */
+/* Accumulate the right-hand side for implicit Cholesky solves. */
 void tgemv_dense_sp_plus1
 (
     int_t k,
@@ -1494,30 +1347,43 @@ void tgemv_dense_sp_plus1
 {
     if (k <= 0 || nnz == 0)
         return;
-    #ifdef NO_FUSED_SPARSE_DENSE
-    for (size_t ix = 0; ix < nnz; ix++)
-        cblas_taxpy(k, vec_sp[ix] + (real_t)1, DenseMat + (size_t)ixB[ix] * lda, 1, OutputVec, 1);
-    #else
     size_t ix = 0;
+    #ifndef NO_FUSED_SPARSE_DENSE
     for (; nnz - ix >= 4; ix += 4) {
+        const real_t *x[4];
         real_t a[4];
+        indexed_rows_4(DenseMat, lda, ixB + ix, x);
         for (int u = 0; u < 4; u++)
-            a[u] = vec_sp[ix + (size_t)u] + (real_t)1;
-        axpy_dense_row_4(
-            k, a,
-            DenseMat + (size_t)ixB[ix]   * lda,
-            DenseMat + (size_t)ixB[ix+1] * lda,
-            DenseMat + (size_t)ixB[ix+2] * lda,
-            DenseMat + (size_t)ixB[ix+3] * lda,
-            OutputVec
-        );
+            a[u] = vec_sp[ix + u] + (real_t)1;
+        axpy_dense_row_4(k, a, x[0], x[1], x[2], x[3], OutputVec);
     }
-    for (; ix < nnz; ix++)
-        cblas_taxpy(k, vec_sp[ix] + (real_t)1, DenseMat + (size_t)ixB[ix] * lda, 1, OutputVec, 1);
     #endif
+    for (; ix < nnz; ix++) {
+        const real_t *x = DenseMat + (size_t)ixB[ix] * lda;
+        cblas_taxpy(k, vec_sp[ix] + (real_t)1, x, 1, OutputVec, 1);
+    }
 }
 
-/* Upper triangle A += sum_{ix=0}^{nnz-1} alpha * (w[ix] + w_shift) * x_ix * x_ix^T */
+#ifndef NO_FUSED_SPARSE_DENSE
+static inline void syr_dense_row_4
+(
+    int_t k, const real_t w[4],
+    const real_t *x0, const real_t *x1,
+    const real_t *x2, const real_t *x3,
+    real_t *restrict A, size_t lda
+)
+{
+    for (int_t i = 0; i < k; i++) {
+        const real_t a[4] = {
+            w[0] * x0[i], w[1] * x1[i], w[2] * x2[i], w[3] * x3[i]
+        };
+        axpy_dense_row_4(k - i, a, x0 + i, x1 + i, x2 + i, x3 + i,
+                         A + (size_t)i * lda + (size_t)i);
+    }
+}
+#endif
+
+/* Update the upper triangle of A using indexed rows of DenseMat. */
 void indexed_syrk
 (
     int_t k,
@@ -1528,88 +1394,39 @@ void indexed_syrk
     real_t A[], size_t lda
 )
 {
-    if (k <= 0 || nnz == 0 || alpha == (real_t)0)
+    if (k <= 0 || nnz == 0)
         return;
-    #ifdef NO_FUSED_SPARSE_DENSE
-    for (size_t ix = 0; ix < nnz; ix++) {
-        real_t w = (weight == NULL) ? alpha : alpha * (weight[ix] + w_shift);
-        syr_single_row(k, w, DenseMat + (size_t)ixB[ix] * ldb, A, lda);
-    }
-    #else
-    real_t buf[CMFREC_PACK_STACK_ELEMS];
-    size_t blk_max = (size_t)CMFREC_PACK_STACK_ELEMS / (size_t)k;
-    if (blk_max > (size_t)INT_MAX) blk_max = (size_t)INT_MAX;
-    if (nnz < 2 || blk_max < 2 ||
-        (nnz < CMFREC_SYRK_MIN_WORK && (size_t)k < CMFREC_SYRK_MIN_WORK &&
-         nnz * (size_t)k < CMFREC_SYRK_MIN_WORK) ||
-        isnan(alpha))
-    {
-        for (size_t ix = 0; ix < nnz; ix++) {
-            real_t w = (weight == NULL) ? alpha : alpha * (weight[ix] + w_shift);
-            syr_single_row(k, w, DenseMat + (size_t)ixB[ix] * ldb, A, lda);
+    size_t ix = 0;
+    #ifndef NO_FUSED_SPARSE_DENSE
+    /* Constant unit weights eliminate all four scales in each triangle row. */
+    if (weight == NULL && alpha == 1.) {
+        const real_t unit[4] = {1., 1., 1., 1.};
+        for (; nnz - ix >= 4; ix += 4) {
+            const real_t *x[4];
+            indexed_rows_4(DenseMat, ldb, ixB + ix, x);
+            syr_dense_row_4(k, unit, x[0], x[1], x[2], x[3], A, lda);
         }
-        return;
-    }
-
-    const size_t row_bytes = (size_t)k * sizeof(real_t);
-    if (weight == NULL) {
-        for (size_t ix = 0; ix < nnz; ) {
-            size_t blk = nnz - ix;
-            if (blk > blk_max) blk = blk_max;
-            if (blk >= 2 && (blk >= CMFREC_SYRK_MIN_WORK ||
-                             (size_t)k >= CMFREC_SYRK_MIN_WORK ||
-                             blk * (size_t)k >= CMFREC_SYRK_MIN_WORK)) {
-                for (size_t t = 0; t < blk; t++)
-                    memcpy(buf + t * (size_t)k,
-                           DenseMat + (size_t)ixB[ix + t] * ldb,
-                           row_bytes);
-                cblas_tsyrk(CblasRowMajor, CblasUpper, CblasTrans,
-                            k, (int_t)blk, alpha, buf, k, (real_t)1, A, (int_t)lda);
-            } else {
-                for (size_t t = 0; t < blk; t++)
-                    syr_single_row(k, alpha, DenseMat + (size_t)ixB[ix + t] * ldb, A, lda);
-            }
-            ix += blk;
-        }
-        return;
-    }
-
-    const real_t alpha_abs = fabs_t(alpha);
-    const bool flip = alpha < (real_t)0;
-    size_t n_pos = 0, n_neg = 0;
-    for (size_t ix = 0; ix < nnz; ix++) {
-        real_t w = (w_shift == (real_t)0) ? weight[ix] : (weight[ix] + w_shift);
-        if (flip) w = -w;
-        if (w > (real_t)0) {
-            const real_t sw = sqrt_t(w);
-            const real_t *restrict src = DenseMat + (size_t)ixB[ix] * ldb;
-            real_t *restrict dst = buf + n_pos * (size_t)k;
-            for (int_t j = 0; j < k; j++)
-                dst[j] = sw * src[j];
-            n_pos++;
-        } else if (w < (real_t)0) {
-            const real_t sw = sqrt_t(-w);
-            const real_t *restrict src = DenseMat + (size_t)ixB[ix] * ldb;
-            real_t *restrict dst = buf + (blk_max - 1 - n_neg) * (size_t)k;
-            for (int_t j = 0; j < k; j++)
-                dst[j] = sw * src[j];
-            n_neg++;
-        } else if (w != (real_t)0) {
-            /* NaN weight: delegate to single-row syr to preserve NaN propagation */
-            syr_single_row(k, alpha * (weight[ix] + w_shift),
-                           DenseMat + (size_t)ixB[ix] * ldb, A, lda);
-        }
-
-        if (n_pos + n_neg == blk_max) {
-            flush_syrk_block(k, alpha_abs, buf, n_pos, A, lda);
-            flush_syrk_block(k, -alpha_abs, buf + (blk_max - n_neg) * (size_t)k, n_neg, A, lda);
-            n_pos = 0;
-            n_neg = 0;
+    } else {
+        real_t w[4] = {alpha, alpha, alpha, alpha};
+        for (; nnz - ix >= 4; ix += 4) {
+            const real_t *x[4];
+            indexed_rows_4(DenseMat, ldb, ixB + ix, x);
+            if (weight != NULL)
+                for (int u = 0; u < 4; u++)
+                    w[u] = alpha * (weight[ix + u] + w_shift);
+            syr_dense_row_4(k, w, x[0], x[1], x[2], x[3], A, lda);
         }
     }
-    flush_syrk_block(k, alpha_abs, buf, n_pos, A, lda);
-    flush_syrk_block(k, -alpha_abs, buf + (blk_max - n_neg) * (size_t)k, n_neg, A, lda);
     #endif
+    for (; ix < nnz; ix++) {
+        real_t w = (weight == NULL)? alpha : alpha * (weight[ix] + w_shift);
+        const real_t *x = DenseMat + (size_t)ixB[ix] * ldb;
+        #ifdef AVOID_BLAS_SYR
+        custom_syr(k, w, x, A, (int_t)lda);
+        #else
+        cblas_tsyr(CblasRowMajor, CblasUpper, k, w, x, 1, A, (int_t)lda);
+        #endif
+    }
 }
 
 /* X <- alpha*A*B + X | A(m,k) is sparse CSR, B(k,n) is dense */
@@ -1624,7 +1441,6 @@ void tgemm_sp_dense
 {
     if (m <= 0 || n <= 0 || indptr[0] == indptr[m])
         return;
-    real_t *restrict row_ptr;
     #if defined(_OPENMP) && \
                 ( (_OPENMP < 200801)  /* OpenMP < 3.0 */ \
                   || defined(_WIN32) || defined(_WIN64) \
@@ -1632,61 +1448,14 @@ void tgemm_sp_dense
     long long row;
     #endif
 
-    if (alpha != 1.)
-        #pragma omp parallel for schedule(guided) num_threads(nthreads) \
-                shared(m, n, alpha, ldb, ldc, OutputMat, DenseMat, indptr, indices, values) \
-                private(row_ptr)
-        for (size_t_for row = 0; row < (size_t)m; row++) {
-            row_ptr = OutputMat + row*ldc;
-            size_t col = indptr[row];
-            size_t end = indptr[row+1];
-            #ifdef NO_FUSED_SPARSE_DENSE
-            for (; col < end; col++)
-                cblas_taxpy(n, alpha*values[col], DenseMat + (size_t)indices[col]*ldb, 1, row_ptr, 1);
-            #else
-            for (; end - col >= 4; col += 4) {
-                real_t a[4];
-                for (int u = 0; u < 4; u++)
-                    a[u] = alpha * values[col + (size_t)u];
-                axpy_dense_row_4(
-                    n, a,
-                    DenseMat + (size_t)indices[col]*ldb,
-                    DenseMat + (size_t)indices[col+1]*ldb,
-                    DenseMat + (size_t)indices[col+2]*ldb,
-                    DenseMat + (size_t)indices[col+3]*ldb,
-                    row_ptr
-                );
-            }
-            for (; col < end; col++)
-                cblas_taxpy(n, alpha*values[col], DenseMat + (size_t)indices[col]*ldb, 1, row_ptr, 1);
-            #endif
-        }
-    else
-        #pragma omp parallel for schedule(guided) num_threads(nthreads) \
-                shared(m, n, ldb, ldc, OutputMat, DenseMat, indptr, indices, values) \
-                private(row_ptr)
-        for (size_t_for row = 0; row < (size_t)m; row++) {
-            row_ptr = OutputMat + row*ldc;
-            size_t col = indptr[row];
-            size_t end = indptr[row+1];
-            #ifdef NO_FUSED_SPARSE_DENSE
-            for (; col < end; col++)
-                cblas_taxpy(n, values[col], DenseMat + (size_t)indices[col]*ldb, 1, row_ptr, 1);
-            #else
-            for (; end - col >= 4; col += 4) {
-                axpy_dense_row_4(
-                    n, values + col,
-                    DenseMat + (size_t)indices[col]*ldb,
-                    DenseMat + (size_t)indices[col+1]*ldb,
-                    DenseMat + (size_t)indices[col+2]*ldb,
-                    DenseMat + (size_t)indices[col+3]*ldb,
-                    row_ptr
-                );
-            }
-            for (; col < end; col++)
-                cblas_taxpy(n, values[col], DenseMat + (size_t)indices[col]*ldb, 1, row_ptr, 1);
-            #endif
-        }
+    #pragma omp parallel for schedule(guided) num_threads(nthreads) \
+            shared(m, n, alpha, ldb, ldc, OutputMat, DenseMat, indptr, indices, values)
+    for (size_t_for row = 0; row < (size_t)m; row++) {
+        size_t start = indptr[row];
+        tgemv_dense_sp(m, n, alpha, DenseMat, ldb,
+                       indices + start, values + start, indptr[row+1] - start,
+                       OutputMat + row*ldc);
+    }
 }
 
 /* x <- alpha*t(A)*v + x | A[m,n] is dense, v[m] is sparse, x[n] is dense */
@@ -1700,46 +1469,23 @@ void tgemv_dense_sp
 {
     if (n <= 0 || nnz == 0)
         return;
-    #ifdef NO_FUSED_SPARSE_DENSE
-    if (alpha != 1.)
-        for (size_t ix = 0; ix < nnz; ix++)
-            cblas_taxpy(n, alpha*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
-    else
-        for (size_t ix = 0; ix < nnz; ix++)
-            cblas_taxpy(n, vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
-    #else
     size_t ix = 0;
-    if (alpha != 1.) {
-        for (; nnz - ix >= 4; ix += 4) {
+    #ifndef NO_FUSED_SPARSE_DENSE
+    for (; nnz - ix >= 4; ix += 4) {
+        const real_t *x[4];
+        indexed_rows_4(DenseMat, lda, ixB + ix, x);
+        if (alpha == 1.) {
+            axpy_dense_row_4(n, vec_sp + ix, x[0], x[1], x[2], x[3], OutputVec);
+        } else {
             real_t a[4];
             for (int u = 0; u < 4; u++)
-                a[u] = alpha * vec_sp[ix + (size_t)u];
-            axpy_dense_row_4(
-                n, a,
-                DenseMat + (size_t)ixB[ix]*lda,
-                DenseMat + (size_t)ixB[ix+1]*lda,
-                DenseMat + (size_t)ixB[ix+2]*lda,
-                DenseMat + (size_t)ixB[ix+3]*lda,
-                OutputVec
-            );
+                a[u] = alpha * vec_sp[ix + u];
+            axpy_dense_row_4(n, a, x[0], x[1], x[2], x[3], OutputVec);
         }
-        for (; ix < nnz; ix++)
-            cblas_taxpy(n, alpha*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
-    } else {
-        for (; nnz - ix >= 4; ix += 4) {
-            axpy_dense_row_4(
-                n, vec_sp + ix,
-                DenseMat + (size_t)ixB[ix]*lda,
-                DenseMat + (size_t)ixB[ix+1]*lda,
-                DenseMat + (size_t)ixB[ix+2]*lda,
-                DenseMat + (size_t)ixB[ix+3]*lda,
-                OutputVec
-            );
-        }
-        for (; ix < nnz; ix++)
-            cblas_taxpy(n, vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
     }
     #endif
+    for (; ix < nnz; ix++)
+        cblas_taxpy(n, alpha * vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
 }
 
 /* Same but with an array of weights */
@@ -1753,27 +1499,19 @@ void tgemv_dense_sp_weighted
 {
     if (n <= 0 || nnz == 0)
         return;
-    #ifdef NO_FUSED_SPARSE_DENSE
-    for (size_t ix = 0; ix < nnz; ix++)
-        cblas_taxpy(n, alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
-    #else
     size_t ix = 0;
+    #ifndef NO_FUSED_SPARSE_DENSE
     for (; nnz - ix >= 4; ix += 4) {
+        const real_t *x[4];
+        indexed_rows_4(DenseMat, lda, ixB + ix, x);
         real_t a[4];
         for (int u = 0; u < 4; u++)
-            a[u] = alpha[ix + (size_t)u] * vec_sp[ix + (size_t)u];
-        axpy_dense_row_4(
-            n, a,
-            DenseMat + (size_t)ixB[ix]*lda,
-            DenseMat + (size_t)ixB[ix+1]*lda,
-            DenseMat + (size_t)ixB[ix+2]*lda,
-            DenseMat + (size_t)ixB[ix+3]*lda,
-            OutputVec
-        );
+            a[u] = alpha[ix + u] * vec_sp[ix + u];
+        axpy_dense_row_4(n, a, x[0], x[1], x[2], x[3], OutputVec);
     }
-    for (; ix < nnz; ix++)
-        cblas_taxpy(n, alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
     #endif
+    for (; ix < nnz; ix++)
+        cblas_taxpy(n, alpha[ix] * vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
 }
 
 /* Same, but with both array of weights and scalar weight */
@@ -1787,27 +1525,19 @@ void tgemv_dense_sp_weighted2
 {
     if (n <= 0 || nnz == 0)
         return;
-    #ifdef NO_FUSED_SPARSE_DENSE
-    for (size_t ix = 0; ix < nnz; ix++)
-        cblas_taxpy(n, alpha2*alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
-    #else
     size_t ix = 0;
+    #ifndef NO_FUSED_SPARSE_DENSE
     for (; nnz - ix >= 4; ix += 4) {
+        const real_t *x[4];
+        indexed_rows_4(DenseMat, lda, ixB + ix, x);
         real_t a[4];
         for (int u = 0; u < 4; u++)
-            a[u] = alpha2 * alpha[ix + (size_t)u] * vec_sp[ix + (size_t)u];
-        axpy_dense_row_4(
-            n, a,
-            DenseMat + (size_t)ixB[ix]*lda,
-            DenseMat + (size_t)ixB[ix+1]*lda,
-            DenseMat + (size_t)ixB[ix+2]*lda,
-            DenseMat + (size_t)ixB[ix+3]*lda,
-            OutputVec
-        );
+            a[u] = alpha2 * alpha[ix + u] * vec_sp[ix + u];
+        axpy_dense_row_4(n, a, x[0], x[1], x[2], x[3], OutputVec);
     }
-    for (; ix < nnz; ix++)
-        cblas_taxpy(n, alpha2*alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
     #endif
+    for (; ix < nnz; ix++)
+        cblas_taxpy(n, alpha2 * alpha[ix] * vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
 }
 
 void tgemv_dense_sp_notrans
