@@ -4666,7 +4666,7 @@ void optimizeA_collective
     #ifdef TEST_CG
     use_cg = true;
     max_cg_steps = 10000;
-    set_to_zero_(A, (size_t)max2(m, m_u)*(size_t)lda - (size_t)(lda-k_totA),
+    set_to_zero_(A, (size_t)max2(m, m_u)*(size_t)lda - (size_t)(lda-(k_user+k+k_main)),
                  nthreads);
     #endif
 
