@@ -1624,7 +1624,8 @@ void collective_closed_form_block
     /* =================== Part 2 ======================
        Constructing t(Be)*Be, lower-right square (from B) */
     if ((Xa_dense != NULL && weight == NULL && prefer_BtB) ||
-        (Xa_dense == NULL && NA_as_zero_X))
+        (Xa_dense == NULL && NA_as_zero_X) ||
+        (prefer_BtB && precomputedBtB != NULL && (NA_as_zero_X || !cnt_NA_x)))
     {
         if (precomputedBtB != NULL) {
             sum_mat(k+k_main, k+k_main,
