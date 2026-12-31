@@ -40,7 +40,7 @@ year of release) and about the users (age, occupation), which will be used here 
 construct a better recommendation model.
 
 **For a more comprehensive introduction see also the `cmfrec`
-[Python Notebook](https://nbviewer.jupyter.org/github/david-cortes/cmfrec/blob/master/example/cmfrec_movielens_sideinfo.ipynb),
+[Python Notebook](https://github.com/david-cortes/cmfrec/blob/master/example/cmfrec_movielens_sideinfo.ipynb),
 which uses the more richer MovieLens1M instead (not provided by R packages)**.
 
 ## Matrix Factorization
