@@ -200,7 +200,7 @@ model, as it will tend to recommend items with only one user giving the maximum 
 
 By default, ALS-based models are broken down to small problems involving linear systems,
 which are in turned solved through the
-[Conjugate Gradient](http://rs1.sze.hu/~gtakacs/download/recsys_2011_draft.pdf) method,
+[Conjugate Gradient](https://dl.acm.org/doi/pdf/10.1145/2043932.2043987) method,
 but `cmfrec` can also use a Cholesky solver for them, which is slower but tends to
 result in better-quality solutions for explicit-feedback.
 
